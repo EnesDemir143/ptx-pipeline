@@ -1,0 +1,377 @@
+"""V3 (part 3): candidate selection -- ranking key, opening rules, FD plan."""
+
+import copy
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+
+from sharpness_matters.ptx.corrected.frozen import sha256_file
+
+from ptx3.config import (
+    Recipe,
+    compose_recipe,
+    load_candidate,
+    load_common,
+    recipe_sha256,
+)
+from ptx3.lock import LockError, lock_file, write_once_json
+from ptx3.select import BASE_CANDIDATES, final, load_run, round1
+
+REPO_CONFIGS = Path(__file__).resolve().parents[1] / "configs"
+
+# protokol §8.4.2: (backbone, P, A, M, loss, order_rank)
+ROWS = {
+    "D01": ("densenet121", False, False, False, "weighted_bce", 1),
+    "D02": ("densenet121", True, False, False, "weighted_bce", 2),
+    "D03": ("densenet121", False, True, False, "weighted_bce", 3),
+    "D04": ("densenet121", False, False, True, "weighted_bce", 4),
+    "D05": ("densenet121", True, True, False, "weighted_bce", 5),
+    "D06": ("densenet121", True, False, True, "weighted_bce", 6),
+    "D07": ("densenet121", True, True, True, "weighted_bce", 7),
+    "D08": ("densenet121", False, False, False, "unweighted_bce", 8),
+    "D09": ("densenet121", False, False, False, "weighted_focal", 9),
+    "D10": ("efficientnet_b3", False, False, False, "weighted_bce", 10),
+}
+
+
+def _recipes() -> dict:
+    common = load_common(REPO_CONFIGS / "common.yaml")
+    base = compose_recipe(
+        common, load_candidate(REPO_CONFIGS / "candidates" / "D01.yaml")
+    ).to_dict()
+    recipes = {}
+    for candidate_id, (backbone, photo, ema, mix, loss, rank) in ROWS.items():
+        recipe = copy.deepcopy(base)
+        recipe.update(
+            {
+                "candidate_id": candidate_id,
+                "order_rank": rank,
+                "backbone": backbone,
+                "photometric_enabled": photo,
+                "ema_enabled": ema,
+                "mixstyle_enabled": mix,
+                "loss": loss,
+                "deviations": [],
+            }
+        )
+        recipes[candidate_id] = recipe
+    return recipes
+
+
+def _write_fake_run(
+    cv_root: Path,
+    candidate_id: str,
+    s_h: float,
+    cost_total: float,
+    recipe: dict,
+    best_epochs=(1, 1),
+    tau: float = 0.3,
+    img_size: int = 64,
+    common_sha256: str = None,
+):
+    run_path = cv_root / candidate_id / "{}_64_logs".format(candidate_id)
+    run_path.mkdir(parents=True, exist_ok=True)
+    folds = []
+    cost_folds = []
+    for index, epoch in enumerate(best_epochs):
+        checkpoint = run_path / "fold_{}.ckpt".format(index)
+        checkpoint.write_bytes("fold-{}".format(index).encode("utf-8"))
+        folds.append(
+            {
+                "fold": index,
+                "best_epoch": int(epoch),
+                "stopped_epoch": int(epoch) + 1,
+                "checkpoint_path": str(checkpoint),
+                "sha256": sha256_file(checkpoint),
+                "val_auroc": float(s_h),
+                "n_train": 6,
+                "n_val": 2,
+                "pos_weight": 1.0,
+            }
+        )
+        cost_folds.append(
+            {
+                "optimizer_steps": 6,
+                "n_trainable_params": 1000,
+                "train_seconds": 1.0,
+                "ema_updates": 0,
+                "stopped_epoch": int(epoch) + 1,
+            }
+        )
+    record = {
+        "model_name": candidate_id,
+        "img_size": img_size,
+        "k_folds": len(best_epochs),
+        "fold_manifest_sha256": "0" * 64,
+        "fold_manifest_provenance_version": 1,
+        "folds": folds,
+        "S_h": float(s_h),
+        "pooled_oof_auroc": float(s_h),
+        "tau": float(tau),
+        "target_sensitivity": 0.95,
+        "oof_csv": "oof_predictions.csv",
+    }
+    (run_path / "cv_record.json").write_text(json.dumps(record), encoding="utf-8")
+    meta = {
+        "candidate_id": candidate_id,
+        "recipe": recipe,
+        "recipe_sha256": recipe_sha256(recipe),
+        "common_sha256": common_sha256 or sha256_file(REPO_CONFIGS / "common.yaml"),
+        "candidate_sha256": "2" * 64,
+        "pretrained_tag": None,
+        "effective_pos_weight": [1.0] * len(best_epochs),
+        "cost": {
+            "rule": "optimizer_steps_x_params",
+            "folds": cost_folds,
+            "cost_total": int(cost_total),
+        },
+        "env": {},
+    }
+    write_once_json(run_path / "run_meta.json", meta)
+
+
+def _configs(tmp_path: Path) -> Path:
+    configs_dir = tmp_path / "configs"
+    (configs_dir / "candidates").mkdir(parents=True, exist_ok=True)
+    common = (REPO_CONFIGS / "common.yaml").read_text(encoding="utf-8")
+    (configs_dir / "common.yaml").write_text(common, encoding="utf-8")
+    lock_file(configs_dir / "common.yaml")
+    return configs_dir
+
+
+def _tree(tmp_path: Path, scores: dict, costs: dict = None, folds: dict = None):
+    recipes = _recipes()
+    costs = costs or {}
+    folds = folds or {}
+    cv_root = tmp_path / "cv"
+    for candidate_id in BASE_CANDIDATES:
+        _write_fake_run(
+            cv_root,
+            candidate_id,
+            scores[candidate_id],
+            costs.get(candidate_id, 5000),
+            recipes[candidate_id],
+            best_epochs=folds.get(candidate_id, (1, 1)),
+        )
+    return cv_root, recipes
+
+
+def test_round1_opens_d11_when_d07_wins(tmp_path):
+    scores = {candidate: 0.5 for candidate in BASE_CANDIDATES}
+    scores.update({"D07": 0.9, "D01": 0.7, "D08": 0.5, "D09": 0.4})
+    cv_root, _ = _tree(tmp_path, scores)
+    configs_dir = _configs(tmp_path)
+
+    payload = round1(cv_root, configs_dir, tmp_path / "selection")
+
+    assert payload["h1"] == "D07"
+    assert payload["g_star"] == "D07"
+    assert payload["l_star"] == "D01"
+    assert payload["opened"] == ["D11"]
+
+    generated = configs_dir / "candidates" / "generated" / "D11.yaml"
+    assert generated.is_file()
+    candidate = load_candidate(generated)
+    assert candidate.id == "D11"
+    assert candidate.order_rank == 11
+    assert candidate.to_dict()["backbone"] == "densenet121"
+    assert candidate.to_dict()["photometric"] is False
+    assert candidate.to_dict()["ema"] is True
+    assert candidate.to_dict()["mixstyle"] is True
+    assert candidate.to_dict()["loss"] == "weighted_bce"
+
+    on_disk = json.loads((tmp_path / "selection" / "round1.json").read_text())
+    assert on_disk["opened"] == ["D11"]
+    assert on_disk["ranking"][0] == "D07"
+
+    # Same records -> same payload, same generated config, no write-once conflict.
+    assert round1(cv_root, configs_dir, tmp_path / "selection") == payload
+
+
+def test_round1_opens_d13_for_efficientnet_with_g_star_flags(tmp_path):
+    scores = {candidate: 0.5 for candidate in BASE_CANDIDATES}
+    scores.update({"D10": 0.9, "D03": 0.85, "D01": 0.7, "D08": 0.5, "D09": 0.4})
+    cv_root, _ = _tree(tmp_path, scores)
+    configs_dir = _configs(tmp_path)
+
+    payload = round1(cv_root, configs_dir, tmp_path / "selection")
+
+    assert payload["h1"] == "D10"
+    assert payload["g_star"] == "D03"
+    assert payload["l_star"] == "D01"
+    assert payload["opened"] == ["D13"]
+
+    candidate = load_candidate(configs_dir / "candidates" / "generated" / "D13.yaml")
+    values = candidate.to_dict()
+    assert values["backbone"] == "efficientnet_b3"
+    assert values["photometric"] is False
+    assert values["ema"] is True
+    assert values["mixstyle"] is False
+    assert values["loss"] == "weighted_bce"
+    assert values["order_rank"] == 13
+
+
+def test_round1_opens_nothing_when_g_star_is_d01(tmp_path):
+    scores = {candidate: 0.5 for candidate in BASE_CANDIDATES}
+    scores.update({"D09": 0.95, "D07": 0.6, "D01": 0.7, "D08": 0.5})
+    cv_root, _ = _tree(tmp_path, scores)
+    configs_dir = _configs(tmp_path)
+
+    payload = round1(cv_root, configs_dir, tmp_path / "selection")
+
+    assert payload["h1"] == "D09"
+    assert payload["g_star"] == "D01"
+    assert payload["l_star"] == "D09"
+    assert payload["opened"] == []
+    assert payload["generated_configs"] == {}
+    assert not (configs_dir / "candidates" / "generated").exists()
+
+
+def test_round1_ranking_ties_fall_to_cost_then_order_rank(tmp_path):
+    scores = {candidate: 0.2 for candidate in BASE_CANDIDATES}
+    scores.update({"D01": 0.9, "D02": 0.75, "D03": 0.75, "D04": 0.8, "D05": 0.8})
+    costs = {"D02": 9000, "D03": 1000}
+    cv_root, _ = _tree(tmp_path, scores, costs=costs)
+    configs_dir = _configs(tmp_path)
+
+    payload = round1(cv_root, configs_dir, tmp_path / "selection")
+    ranking = payload["ranking"]
+
+    assert ranking[0] == "D01"
+    # equal S(h): the cheaper run wins
+    assert ranking.index("D03") < ranking.index("D02")
+    # equal S(h) and equal cost: the pre-registered order decides
+    assert ranking.index("D04") < ranking.index("D05")
+    assert payload["candidates"]["D03"]["cost_total"] == 1000
+
+
+def test_round1_does_not_open_a_duplicate_recipe(tmp_path, monkeypatch):
+    scores = {candidate: 0.5 for candidate in BASE_CANDIDATES}
+    scores.update({"D10": 0.9, "D03": 0.85, "D01": 0.7, "D08": 0.5, "D09": 0.4})
+    cv_root, recipes = _tree(tmp_path, scores)
+    configs_dir = _configs(tmp_path)
+
+    import ptx3.select as select_module
+
+    monkeypatch.setattr(
+        select_module,
+        "compose_recipe",
+        lambda common, payload: Recipe(values=copy.deepcopy(recipes["D03"])),
+    )
+    payload = round1(cv_root, configs_dir, tmp_path / "selection")
+
+    assert payload["opened"] == []
+    assert "D13" in payload["skipped_duplicate_recipe"]
+    assert payload["skipped_duplicate_recipe"]["D13"] == select_module._content_sha256(
+        recipes["D03"]
+    )
+
+
+def test_round1_d13_keeps_d10_deviations(tmp_path):
+    scores = {candidate: 0.5 for candidate in BASE_CANDIDATES}
+    scores.update({"D10": 0.9, "D03": 0.85, "D01": 0.7, "D08": 0.5, "D09": 0.4})
+    recipes = _recipes()
+    deviation = {"field": "train.batch_size", "value": 4, "reason": "B3 memory"}
+    recipes["D10"]["deviations"] = [deviation]
+    recipes["D10"]["train"]["batch_size"] = 4
+    cv_root = tmp_path / "cv"
+    for candidate_id in BASE_CANDIDATES:
+        _write_fake_run(cv_root, candidate_id, scores[candidate_id], 5000, recipes[candidate_id])
+    configs_dir = _configs(tmp_path)
+
+    payload = round1(cv_root, configs_dir, tmp_path / "selection")
+
+    assert payload["opened"] == ["D13"]
+    candidate = load_candidate(configs_dir / "candidates" / "generated" / "D13.yaml")
+    assert candidate.to_dict()["deviations"] == [deviation]
+    common = load_common(configs_dir / "common.yaml")
+    assert compose_recipe(common, candidate).to_dict()["train"]["batch_size"] == 4
+
+
+def test_round1_refuses_runs_trained_under_another_common_config(tmp_path):
+    scores = {candidate: 0.5 for candidate in BASE_CANDIDATES}
+    cv_root, recipes = _tree(tmp_path, scores)
+    other = cv_root / "D04" / "D04_64_logs"
+    for name in ("run_meta.json", "run_meta.json.sha256", "cv_record.json"):
+        (other / name).unlink()
+    _write_fake_run(cv_root, "D04", 0.5, 5000, recipes["D04"], common_sha256="f" * 64)
+    configs_dir = _configs(tmp_path)
+
+    with pytest.raises(RuntimeError, match="D04"):
+        round1(cv_root, configs_dir, tmp_path / "selection")
+
+
+def test_final_computes_e_fd_and_locks_the_plan(tmp_path):
+    scores = {candidate: 0.3 for candidate in BASE_CANDIDATES}
+    scores["D01"] = 0.91
+    scores["D02"] = 0.9
+    cv_root, _ = _tree(
+        tmp_path, scores, folds={"D01": (12, 15, 14, 13, 17)}
+    )
+    configs_dir = _configs(tmp_path)
+    seeds_path = configs_dir / "fd_seeds.yaml"
+    seeds_path.write_text(
+        yaml.safe_dump({"status": "approved", "seeds": [11, 22, 33]}), encoding="utf-8"
+    )
+    lock_file(seeds_path)
+    round1(cv_root, configs_dir, tmp_path / "selection")
+
+    plan = final(cv_root, configs_dir, seeds_path, tmp_path / "selection")
+
+    assert plan["winner"] == "D01"
+    assert plan["best_epochs"] == [12, 15, 14, 13, 17]
+    assert plan["e_fd"] == 15  # ceil(71 / 5) with 1-based best epochs
+    assert plan["tau"] == pytest.approx(0.3)
+    assert plan["seeds"] == [11, 22, 33]
+    assert plan["opened"] == []
+    # 6 optimizer steps per fold over `stopped_epoch = best_epoch + 1` epochs, averaged
+    assert plan["steps_per_epoch_cv"] == pytest.approx(
+        sum(6.0 / (epoch + 1) for epoch in (12, 15, 14, 13, 17)) / 5.0
+    )
+
+    plan_path = tmp_path / "selection" / "fd_plan.json"
+    assert plan_path.is_file()
+    assert (Path(str(plan_path) + ".sha256")).is_file()
+    assert load_run(cv_root, "D01")["record"]["S_h"] == pytest.approx(0.91)
+
+
+def test_final_refuses_an_opened_candidate_without_a_run(tmp_path):
+    scores = {candidate: 0.3 for candidate in BASE_CANDIDATES}
+    cv_root, _ = _tree(tmp_path, scores)
+    configs_dir = _configs(tmp_path)
+    seeds_path = configs_dir / "fd_seeds.yaml"
+    seeds_path.write_text(
+        yaml.safe_dump({"status": "approved", "seeds": [11]}), encoding="utf-8"
+    )
+    lock_file(seeds_path)
+    write_once_json(
+        tmp_path / "selection" / "round1.json",
+        {"opened": ["D11"], "ranking": ["D01"], "h1": "D01"},
+    )
+
+    with pytest.raises(RuntimeError, match="D11"):
+        final(cv_root, configs_dir, seeds_path, tmp_path / "selection")
+    assert not (tmp_path / "selection" / "fd_plan.json").exists()
+
+
+def test_final_refuses_unapproved_seeds(tmp_path):
+    scores = {candidate: 0.3 for candidate in BASE_CANDIDATES}
+    cv_root, _ = _tree(tmp_path, scores)
+    configs_dir = _configs(tmp_path)
+    seeds_path = configs_dir / "fd_seeds.yaml"
+    seeds_path.write_text(
+        yaml.safe_dump({"status": "draft", "seeds": [11]}), encoding="utf-8"
+    )
+    lock_file(seeds_path)
+    round1(cv_root, configs_dir, tmp_path / "selection")
+
+    with pytest.raises(LockError, match="approved"):
+        final(cv_root, configs_dir, seeds_path, tmp_path / "selection")
+
+
+def test_final_needs_round1_first(tmp_path):
+    cv_root, _ = _tree(tmp_path, {candidate: 0.3 for candidate in BASE_CANDIDATES})
+    with pytest.raises(RuntimeError, match="round1"):
+        final(cv_root, _configs(tmp_path), None, tmp_path / "selection")
