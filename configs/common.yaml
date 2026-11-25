@@ -1,0 +1,61 @@
+# TASLAK — ekip onayı gerekli (protokol §13.1, §13.4.2). Onaylanınca status: approved; sonra `ptx3 lock common`.
+status: draft
+img_size: 512
+cv:
+  k_folds: 5              # protokol §13.4.1 (kararlı)
+  seed: 42                # = stage2 cfg.ptx.corrected.seed (B ile aynı)
+  max_epochs: 20          # E_max = B (baseline_correction §11)
+  patience: 5             # epoch; = B
+  min_delta: 0.0          # = B
+  target_sensitivity: 0.95  # OOF τ kuralı (§5.3)
+optim:
+  name: adamw
+  lr: 1.0e-4              # = B; B→C farkını scheduler+baş ile sınırlı tutar
+  betas: [0.9, 0.999]     # torch varsayılanı = B
+  eps: 1.0e-8
+  weight_decay: 0.01      # torch AdamW varsayılanı; B örtük olarak bunu kullandı
+  weight_decay_scope: all # all | no_bias_norm ; B = all
+schedule:
+  name: cosine_epoch      # validation'sız, epoch-bağımlı (§8.4.1)
+  horizon_epochs: 20      # = E_max; FD'de aynı ufuk korunur (§5.3)
+  warmup_epochs: 0        # B'de warmup yok
+  min_lr_ratio: 0.0
+train:
+  batch_size: 8           # = B
+  accumulate_grad_batches: 1
+  precision: "32"         # = B
+  num_workers: 4
+  deterministic: false
+  bn_mode: train          # train | frozen ; D01 ve D10'da aynı (§13.4.4)
+input:
+  normalization: none     # none | imagenet_gray ; B = none ([0,1] görüntü-başı min–max)
+geometric_aug: stage2     # stage2 train_transform: hflip p=0.5 + RandomRotation(15) = B
+photometric:              # P — yalnız eğitimde, geometrikten sonra
+  order: [gamma, contrast, brightness]
+  gamma:      {p: 0.5, range: [0.8, 1.25]}   # x' = x**g
+  contrast:   {p: 0.5, range: [0.8, 1.2]}    # x' = (x - mean(x)) * c + mean(x)
+  brightness: {p: 0.5, range: [-0.1, 0.1]}  # x' = x + b
+  clamp: [0.0, 1.0]       # her adımdan sonra
+ema:                      # A
+  decay: 0.998            # pencere ≈ 500 adım ≈ fold-train'de ~0,5 epoch (~961 adım/epoch, batch 8)
+  update_every_steps: 1
+  start_step: 0
+  buffers: ema            # ema | copy | recompute
+  eval_weights: ema       # validation, checkpoint seçimi ve final ağırlık EMA
+  fd_decay_rule: same     # same | scale_by_steps  (§13.4.4 seçenek b | a)
+mixstyle:                 # M — yalnız train modunda aktif
+  p: 0.5
+  alpha: 0.1
+  eps: 1.0e-6
+  mix: random
+  layers:
+    densenet121:     [features.denseblock1, features.denseblock2]   # erken bloklar; son bloklar yok (Zhou 2021)
+    efficientnet_b3: [blocks.1, blocks.2]                           # yalnız D13
+head:
+  type: draelos           # draelos | gap ; D15 kilidi draelos
+  conv_channels: 512
+  conv_kernel: 2          # adım 1, dolgu 0 sabit
+backbones:
+  densenet121:     {timm_name: densenet121}        # B ile aynı ağırlık; çözülen pretrained tag kayda yazılır
+  efficientnet_b3: {timm_name: efficientnet_b3.ra2_in1k}
+cost_rule: optimizer_steps_x_params

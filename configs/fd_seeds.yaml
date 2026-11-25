@@ -1,0 +1,4 @@
+# TASLAK — FD eğitimi öncesi ekip onayı gerekli; onaylanınca status: approved, sonra `ptx3 lock seeds`.
+# Protokol §5.3: yalnız tek kazanan tam reçete üç seed ile FD'de yeniden eğitilir.
+status: draft
+seeds: [11, 22, 33]

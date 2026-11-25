@@ -1,0 +1,9 @@
+# TASLAK aday — protokol §8.4.2 matris satırının config karşılığı.
+id: D05
+order_rank: 5
+backbone: densenet121
+photometric: true
+ema: true
+mixstyle: false
+loss: weighted_bce
+deviations: []

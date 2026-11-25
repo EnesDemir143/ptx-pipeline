@@ -1,0 +1,12 @@
+# TASLAK aday — protokol §8.4.2 matris satırının config karşılığı.
+id: D10
+order_rank: 10
+backbone: efficientnet_b3
+photometric: false
+ema: false
+mixstyle: false
+loss: weighted_bce
+# ZORUNLU batch/precision sapması (protokol §8.4.2, §13.4.4 madde 23) fold
+# başına bellek/süre ölçümünden sonra buraya eklenir; değerler ölçülmeden yazılmaz:
+#   - {field: train.batch_size, value: <ölçüm>, reason: "..."}
+deviations: []
