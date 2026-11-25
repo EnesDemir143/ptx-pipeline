@@ -90,8 +90,9 @@ Doğrulanan: stage2 `analysis lock` + `run`, bizim kodun ürettiği planı gerç
    vermez; değer fold başına bellek/süre ölçümünden sonra yazılmalıdır (§13.4.4 madde 23).
 3. **Run-id adlandırması.** Tahmin run id'leri `fd_{winner}_seed{seed}` biçiminde olmalı; aksi hâlde analiz planı
    dosyaları bulamaz. `--run-id-template` ile değiştirilebilir.
-4. **Commit.** Kod commit edilmedi. Dış `ap_articles` deposunda henüz commit yok; commit olana kadar koşu kayıtları
-   `pipeline_commit=None` ve dirty gösterir. Stage2 de izlenmeyen `.DS_Store` yüzünden dirty görünür.
+4. **Commit.** Kod 27 atomik commit olarak `https://github.com/EnesDemir143/ptx-pipeline` deposuna (`main`)
+   pushlandı; `source-code/ptx-pipeline` artık `ap_articles` içinde iç içe ayrı bir git deposudur. Koşu kayıtlarındaki
+   `pipeline_commit` bu deponun commit'ini yazar. Stage2 izlenmeyen `.DS_Store` yüzünden dirty görünür.
 5. **Plandan devralınan açık noktalar:**
    - C'nin geometrik augmentation'ı stage2 `train_transform` ile aynı tutuldu (protokol §13.4.2 madde 21 ekip onayına
      bırakır).
@@ -108,7 +109,90 @@ Doğrulanan: stage2 `analysis lock` + `run`, bizim kodun ürettiği planı gerç
 - Önceden eğitilmiş ağırlıklarla davranış (`pretrained=True`, çözülen `pretrained_tag`) test edilmedi; testler ağ
   kullanmaz.
 
-## 7. Sonraki adım (ayrı yetki gerekir)
+## 7. Kod kapsamı: Aşama 3 ve sonrası
+
+Eğitim ve test (değerlendirme) kodu tamamdır. Bütün testler rastgele başlatılmış modelle ve sentetik veriyle
+koşmuştur; gerçek ağırlıklarla 512 px'te hiçbir koşu yapılmadı.
+
+| Aşama | Komut | Kod durumu |
+|---|---|---|
+| 3a — aday CV | `ptx3 cv` | Hazır: D01–D10 config'leri, stage2 `train_with_kfold` üstünden CV, fold başına maliyet kaydı |
+| 3a — seçim | `ptx3 select round1`, `ptx3 select final` | Hazır: sıralama, D11–D13 açılışı, `E_FD`, τ aktarımı, kilitli `fd_plan.json` |
+| FD | `ptx3 fd` | Hazır: 3 seed, EMA decay kuralı, CV ile aynı LR ufku |
+| 3b — OOF pilotu | `ptx3 xai oof` | Hazır: G0 / HiResCAM / LayerCAM (+ füzyon), `G0_blur`, lokalizasyon, sadakat, kimlik ve ayrışma, ortalama-maske tabanı, alan tersil sınırları, rastgele-çift SSIM referansı |
+| 3b — final XAI | `ptx3 xai final` | Hazır: PTX-498 K1 ve CheXlocalize üzerinde 3 seed, seed başına kimlik denetimi |
+| Değerlendirme | `ptx3 predict` | Hazır: E1–E5 tahmini ve metrikleri, E3 duyarlılığı + Clopper–Pearson, E1 maruziyet günlüğü |
+| Analiz | `ptx3 report plan`, `ptx3 report seeds` | Hazır: stage2 `analysis.py` için ön-kayıtlı plan, üç-seed betimsel özeti |
+
+## 8. Protokolün isteyip kodda eksik kalanlar
+
+Bunlar eğitim veya test kodu değildir; rapor ve analiz eklentileridir ve eğitimin başlamasını engellemez. Koddan
+grep ile doğrulandı (25 Kasım 2026).
+
+### 8.1 Karar beklemeden yazılabilecekler
+
+| # | Protokol | Eksik | Yapılacak |
+|---|---|---|---|
+| 1 | §9.7 S kapısı | `sanity.py`'deki cascading/independent ağırlık randomizasyonunu hiçbir runner çağırmıyor. OOF yalnız rastgele-çift SSIM referansını hesaplıyor; S kapısının kendisi ölçülmüyor | `run_oof` ve `run_final`'a randomizasyon + SSIM ölçümünü bağlamak |
+| 2 | §9.6 tersil kırılımı | Tersil sınırları OOF'ta bulunuyor, ama final XAI sonuçları küçük/orta/büyük lezyona göre ayrılmıyor | Final XAI satırlarına OOF tersil sınırlarıyla alan sınıfı eklemek (dış veride sınırlar yeniden öğrenilmez) |
+| 3 | §5.2, §10.1 CV ablasyon raporu | Fold bazında aday−baseline farkları ve mevcut aday çiftlerinin karşılaştırma tablosu yok (B↔D01, D01↔D02/D03/D04, D02↔D05, D02↔D06, D05↔D07, D06↔D07, D11↔D07, D01↔D08/D09, D01↔D10, G\*↔D12, D10↔D13). `select` yalnız sıralama yapar | Yalnız çalıştırılmış adaylardan fold-başı farklar, S(h) ve pooled OOF AUROC tablosu üreten rapor komutu |
+| 4 | §4.4 duyarlılık aralığı | Clopper–Pearson yalnız E3'te var; E1, E2 ve E4'te duyarlılık/özgüllük aralığı ve ham TP/FP/FN/TN üretilmiyor | `predict` metriklerine bütün iki-sınıflı kohortlar için eklemek |
+| 5 | §11.1 kalibrasyon | Tahmin metriklerinde kalibrasyon yok | Uygun kohortlarda kalibrasyon ölçüsü eklemek (ölçü seçimi raporda yazılır) |
+| 6 | §11.3 maliyet | Yalnız eğitim süresi kaydediliyor; çıkarım ve XAI süresi ile tepe bellek yok | `predict`, `xai oof`, `xai final` ve eğitim kayıtlarına süre ve tepe bellek eklemek |
+
+### 8.2 Karar veya ön koşul bekleyenler
+
+| # | Protokol | Eksik | Neyi bekliyor |
+|---|---|---|---|
+| 7 | §9.7 karar kapıları | B/S/F/R kapılarını marjlarla karara bağlayan kod yok (tek-yönlü alt güven sınırı, intersection–union, Holm). Kod yalnız kapı girdilerini üretir; stage2 analizi BH ve iki-yönlü p kullanır | Marjlar (`δ_F`, `ε_F`, `ε_AUPRC`, `δ_L`, `δ_R`) OOF pilotundan sonra yazılır. Kod marjları `xai.yaml`'dan okuyacak biçimde önceden yazılabilir |
+| 8 | §11.2 üç-seed doğrulayıcı test | Üç seed'i tek kontrastta birleştiren çok-modelli test yok; `report seeds` yalnız betimseldir | Doğrulayıcı hedef kararı (tek artefakt ↔ üç seed ortalaması) |
+| 9 | §10 B+G0 ↔ FD+G0 | Bu karşılaştırma analiz planına girmiyor; B'nin G0 haritaları stage2 saliency koduyla üretilir | B'nin eğitilmesi ve B G0 çıktılarının yollarının sabitlenmesi |
+| 10 | §11.3 alt gruplar | Lezyon boyutu dışındaki alt gruplar (tüp/dren, projeksiyon, kaynak) uygulanmadı | Anotasyon erişimi ve güvenilirliğinin doğrulanması |
+
+## 9. Kod dışı ön koşullar
+
+Kod hazır olsa da aşağıdakiler yapılmadan ilgili adım çalışmaz veya karşılaştırma eksik kalır.
+
+| Ön koşul | Durum | Etkisi |
+|---|---|---|
+| B (Aşama 2 baseline-CV) eğitimi ve B'nin E1–E5 çıkarımı | Stage2 kodu hazır; koşulmadı. `runs/checkpoints/ptx_stage2` ve B tahmin dosyaları diskte yok | Ana karşılaştırmanın bir tarafı eksik; `report plan`'ın `--baseline-dir`'i boş kalır |
+| VinDr DICOM'ları | Diskte yok; `vindr_test.csv` ve `vindr_wide.csv` donmadı; VinDr DICOM kontrolleri koşulmadı | E2, E2-geniş ve E5'in VinDr kısmı çalışmaz |
+| E1 maruziyet günlüğü | Kod hazır (`ptx3 init-exposure-log`); günlük açılmadı | CV, günlük açılmadan başlamaz |
+| Ayar onayı ve kilitler | `common.yaml`, `fd_seeds.yaml`, `xai.yaml` taslak | `ptx3 cv`, `ptx3 select final`, `ptx3 xai final` kilitsiz çalışmaz |
+| Yetkili duman testi (§13.4.2, madde 25) | Denetimler birim testlerde var; gerçek ImageNet ağırlıklarıyla yapılmadı | İlk CV öncesi yapılmalı |
+| Fizibilite ölçümü (madde 17, 23) | Yapılmadı | D10'un zorunlu batch/precision sapması bu ölçüme bağlı |
+| Correction ve veri doğrulamaları (madde 8, 9, 11–14, 16) | Açık | B reçetesinin ve veri kilidinin kanıt kaydı |
+
+## 10. Protokolde karar bekleyenler
+
+**[KARAR BEKLİYOR] olarak işaretli:**
+- K4 (GAP'li D01 kontrolü; kodda `head.type: gap` destekli, config yazılmadı)
+- CAM geometrisi (`xai.yaml` `geometry`: `full_extent` ↔ `center_aligned`; ikisi de kodda)
+- L kolunun G0'ı hangi tensörde hesaplanacak; özel konv çıkışında ayrıca LayerCAM kontrolü olacak mı
+- D15'te reçete aktarımı varsayımı (LR, epoch ve EMA'nın yeni başla yeniden ayarlanmaması)
+- D15 kabul ölçütü
+- Doğrulayıcı hedef: tek artefakt mı, üç seed ortalaması mı
+
+**Etiketsiz ama karar verilmemiş:**
+- EMA ölçeği (a) `scale_by_steps` ↔ (b) `same`, ve BN-buffer politikası (`ema.fd_decay_rule`, `ema.buffers`; ikisi de kodda)
+- D01↔D10 BN politikası (`train.bn_mode`: `train` ↔ `frozen`; ikisi de kodda)
+- Tek final artefaktı belirleme kuralı
+- Geometrik augmentation'ın referansla aynı kalıp kalmayacağı (madde 21; kodda stage2 `train_transform`)
+
+## 11. §13.4.5 kontrol listesinin durumu
+
+34 maddeden 7'si işaretli (1–5, 7, 10, 15). Bu işin açık maddelere katkısı yalnız kod tarafıdır; hiçbir madde bu
+işle kapanmadı:
+
+| Madde | Bu işin katkısı | Neden açık |
+|---|---|---|
+| 6 (E1 maruziyeti) | Kod CV'den önce günlüğü zorunlu tutar; `select` E1 çıktısını okumaz (Review2 doğruladı) | Günlük açılmadı; geçmiş maruziyet denetimi yapılmadı |
+| 19, 21–24 (ortak eğitim, augmentation, P/EMA/MixStyle, model/giriş, maliyet ölçüsü) | Taslak değerler `configs/`'ta; maliyet ölçüsü `optimizer_steps × params` | Ekip onayı yok |
+| 25, 29 (uygulama doğruluğu, kimlik denetimi) | Denetimler birim testlerde var | Gerçek ağırlıklarla yetkili duman testi yok |
+| 8, 9, 11–14, 16–18, 20 | — | Veri, correction ve B işleri |
+| 26–28, 30–34 | Kod altyapısı var (bkz. §8) | OOF pilotu, marjlar ve test öncesi kararlar |
+
+## 12. Sonraki adım (ayrı yetki gerekir)
 
 Sıra `README.md` §2'dedir: `ptx3 init-exposure-log` → ayar onayı + `ptx3 lock common` → D01–D10 için `ptx3 cv`.
-CV ağırlık indirir ve eğitir; yetki olmadan başlatılmaz.
+CV ağırlık indirir ve eğitir; yetki olmadan başlatılmaz. §8.1'deki altı eksik karar beklemeden yazılabilir.
