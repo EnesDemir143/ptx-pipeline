@@ -106,3 +106,37 @@ def test_write_once_json_detects_tampered_hash(tmp_path):
     (tmp_path / "record.json.sha256").write_text("0" * 64 + "\n", encoding="utf-8")
     with pytest.raises(LockError, match="hash mismatch"):
         write_once_json(path, {"seed": 11})
+
+
+def test_write_once_json_refuses_a_dangling_hash(tmp_path):
+    path = tmp_path / "record.json"
+    write_once_json(path, {"seed": 11})
+    hash_file = tmp_path / "record.json.sha256"
+    locked = hash_file.read_text(encoding="utf-8")
+    path.unlink()
+
+    with pytest.raises(LockError, match="record file is missing"):
+        write_once_json(path, {"seed": 22})
+    # The refused write must leave no new record and must not touch the old lock.
+    assert not path.exists()
+    assert hash_file.read_text(encoding="utf-8") == locked
+
+
+def test_empty_lock_file_raises_lockerror_not_indexerror(tmp_path):
+    path = _settings(tmp_path)
+    hash_file = tmp_path / "common.yaml.sha256"
+    hash_file.write_text("", encoding="utf-8")
+
+    with pytest.raises(LockError, match="empty"):
+        require_locked(path)
+    with pytest.raises(LockError, match="empty"):
+        lock_file(path)
+
+
+def test_write_once_json_refuses_an_empty_lock_file(tmp_path):
+    path = tmp_path / "record.json"
+    write_once_json(path, {"seed": 11})
+    (tmp_path / "record.json.sha256").write_text("\n", encoding="utf-8")
+
+    with pytest.raises(LockError, match="empty"):
+        write_once_json(path, {"seed": 11})

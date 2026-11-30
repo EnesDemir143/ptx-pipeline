@@ -1,4 +1,4 @@
-"""CAM geometry: move an attribution map between grids (protocol §7.4, §9.5).
+"""CAM geometry: move an attribution map between grids (protocol §9.4, §9.5).
 
 Two rules are defined:
 

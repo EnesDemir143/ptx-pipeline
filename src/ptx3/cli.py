@@ -2,7 +2,7 @@
 
 Every subcommand parses its arguments, calls exactly one function from the package and
 prints what that function returned. The order the commands must be run in, and which
-of them need separate authorisation (training, weight download, E1-E5 inference, XAI
+of them need separate authorisation (training, weight download, E1-E4 inference, XAI
 runs), is written in ``README.md``.
 """
 
@@ -15,9 +15,15 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import click
 
-from ptx3.config import load_common, load_fd_seeds
-from ptx3.lock import LockError, lock_file
-from ptx3.predict import init_exposure_log, predict_cohort
+from ptx3.config import (
+    candidate_lock_path,
+    candidates_lock_payload,
+    load_common,
+    load_fd_seeds,
+    verify_candidate_locked,
+)
+from ptx3.lock import LockError, lock_file, require_locked, write_once_json
+from ptx3.predict import FD_RECORD_NAME, init_exposure_log, predict_cohort
 from ptx3.provenance import pipeline_root
 from ptx3.report.plans import DEFAULT_RUN_ID_TEMPLATE, build_final_plan
 from ptx3.report.seeds import summarize
@@ -25,6 +31,7 @@ from ptx3.select import final as select_final
 from ptx3.select import round1 as select_round1
 from ptx3.train.cv import run_candidate_cv
 from ptx3.train.fd import train_fd
+from ptx3.xai.geometry import RULES as GEOMETRY_RULES
 from ptx3.xai.run_final import lock_xai, run_final_xai
 from ptx3.xai.run_oof import run_oof_xai
 
@@ -130,24 +137,76 @@ def lock_common_command(common_path: Optional[str]) -> None:
 @click.option("--path", "seeds_path", default=None, type=click.Path(dir_okay=False))
 @_translate_errors
 def lock_seeds_command(seeds_path: Optional[str]) -> None:
-    """Lock `fd_seeds.yaml` once the three FD seeds are approved."""
+    """Lock `fd_seeds.yaml` once the FD seed is approved."""
     target = Path(seeds_path) if seeds_path else _configs() / "fd_seeds.yaml"
     _require_approved(target, load_fd_seeds(target).status)
     _emit({"locked": lock_file(target), "path": str(target)})
 
 
-def _run_xai_lock(xai_path: Optional[str]) -> None:
+@lock.command("candidates")
+@click.option(
+    "--path",
+    "candidates_dir",
+    default=None,
+    type=click.Path(file_okay=False),
+    help="configs/candidates directory; defaults to the pipeline's copy.",
+)
+@_translate_errors
+def lock_candidates_command(candidates_dir: Optional[str]) -> None:
+    """Write the write-once hash list of the ten preregistered candidates (§13.2)."""
+    directory = Path(candidates_dir) if candidates_dir else _configs() / "candidates"
+    lock_path = candidate_lock_path(directory.parent)
+    _emit(
+        {
+            "locked": write_once_json(lock_path, candidates_lock_payload(directory)),
+            "path": str(lock_path),
+        }
+    )
+
+
+OOF_DIR_OPTION = click.option(
+    "--oof-dir",
+    "oof_dir",
+    required=True,
+    type=click.Path(file_okay=False),
+    help="OOF XAI pilot output directory holding summary.json.",
+)
+
+FD_PLAN_OPTION = click.option(
+    "--fd-plan",
+    "fd_plan_path",
+    default=None,
+    type=click.Path(dir_okay=False),
+    help=(
+        "Locked runs/selection/fd_plan.json whose winner the pilot must match; "
+        "defaults to the selection output."
+    ),
+)
+
+
+def _run_xai_lock(
+    xai_path: Optional[str], oof_dir: str, fd_plan_path: Optional[str]
+) -> None:
     """Lock `xai.yaml`; shared by `lock xai` and the canonical `xai lock`."""
     target = Path(xai_path) if xai_path else _configs() / "xai.yaml"
-    _emit({"locked": lock_xai(target), "path": str(target)})
+    _emit(
+        {
+            "locked": lock_xai(target, oof_dir, fd_plan_path),
+            "path": str(target),
+        }
+    )
 
 
 @lock.command("xai")
 @click.option("--path", "xai_path", default=None, type=click.Path(dir_okay=False))
+@OOF_DIR_OPTION
+@FD_PLAN_OPTION
 @_translate_errors
-def lock_xai_command(xai_path: Optional[str]) -> None:
+def lock_xai_command(
+    xai_path: Optional[str], oof_dir: str, fd_plan_path: Optional[str]
+) -> None:
     """Lock `xai.yaml` (same command as `ptx3 xai lock`)."""
-    _run_xai_lock(xai_path)
+    _run_xai_lock(xai_path, oof_dir, fd_plan_path)
 
 
 # ----------------------------------------------------------------------------- CV
@@ -165,6 +224,16 @@ def lock_xai_command(xai_path: Optional[str]) -> None:
 @click.option("--out-root", default=None, type=click.Path(file_okay=False))
 @click.option("--logs-dir", default=None, type=click.Path(file_okay=False))
 @click.option("--accelerator", default="auto", show_default=True)
+@click.option(
+    "--round1",
+    "round1_path",
+    default=None,
+    type=click.Path(dir_okay=False),
+    help=(
+        "Locked runs/selection/round1.json that opens D11-D13; defaults to the "
+        "selection output. Ignored for the base D01-D10 rows."
+    ),
+)
 @_translate_errors
 def cv_command(
     candidate_path: str,
@@ -172,8 +241,18 @@ def cv_command(
     out_root: Optional[str],
     logs_dir: Optional[str],
     accelerator: str,
+    round1_path: Optional[str],
 ) -> None:
     """Cross-validate one candidate (trains: needs separate authorisation)."""
+    configs_dir = Path(common_path).parent if common_path else _configs()
+    record = (
+        Path(round1_path)
+        if round1_path
+        else _root() / "runs" / "selection" / "round1.json"
+    )
+    verify_candidate_locked(
+        candidate_path, candidate_lock_path(configs_dir), round1_path=record
+    )
     result = run_candidate_cv(
         candidate_path,
         common_path=common_path,
@@ -248,15 +327,36 @@ def select_final_command(
 )
 @click.option("--out-root", default=None, type=click.Path(file_okay=False))
 @click.option("--accelerator", default="auto", show_default=True)
+@click.option(
+    "--recover-crashed",
+    is_flag=True,
+    default=False,
+    help=(
+        "Move a marked/half-written seed directory aside to "
+        "<seed>.crashed-<UTC> and retrain; refused when fd_record.json exists."
+    ),
+)
 @_translate_errors
 def fd_command(
-    seed: int, plan_path: Optional[str], out_root: Optional[str], accelerator: str
+    seed: int,
+    plan_path: Optional[str],
+    out_root: Optional[str],
+    accelerator: str,
+    recover_crashed: bool,
 ) -> None:
     """Train one FD seed of the locked winner (trains: needs separate authorisation)."""
     target = (
         Path(plan_path) if plan_path else _root() / "runs" / "selection" / "fd_plan.json"
     )
-    _emit(train_fd(target, seed, out_root=out_root, accelerator=accelerator))
+    _emit(
+        train_fd(
+            target,
+            seed,
+            out_root=out_root,
+            accelerator=accelerator,
+            recover_crashed=recover_crashed,
+        )
+    )
 
 
 # ------------------------------------------------------------------------ predict
@@ -267,14 +367,17 @@ def _fd_context(checkpoint: Path) -> Dict[str, Any]:
 
     The `fd_record.json` next to the checkpoint names the winner, its CV record
     (``winner_record``) and tau; the recipe itself is the one recorded in the winner's
-    `run_meta.json`, so nothing about the run is guessed from the file name.
+    `run_meta.json`, so nothing about the run is guessed from the file name. Both
+    files are locked by the runs that wrote them, so `require_locked` runs before
+    either is read.
     """
-    record_path = checkpoint.parent / "fd_record.json"
+    record_path = checkpoint.parent / FD_RECORD_NAME
     if not record_path.is_file():
         raise click.ClickException(
             f"{record_path} is missing; `predict` reads the recipe, the CV record and "
             "tau from the FD record next to the checkpoint"
         )
+    require_locked(record_path)
     record = json.loads(record_path.read_text(encoding="utf-8"))
     winner_record = record.get("winner_record")
     if not winner_record:
@@ -282,11 +385,15 @@ def _fd_context(checkpoint: Path) -> Dict[str, Any]:
     meta_path = Path(winner_record).parent / "run_meta.json"
     if not meta_path.is_file():
         raise click.ClickException(f"{meta_path} is missing; the winner's recipe is unknown")
+    require_locked(meta_path)
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     if "recipe" not in meta:
         raise click.ClickException(f"{meta_path}: no recipe")
+    if record.get("tau") is None:
+        raise click.ClickException(
+            f"{record_path}: no tau; the FD record must carry the winner's OOF threshold"
+        )
     return {
-        "fd_record": record,
         "record_path": str(winner_record),
         "recipe": meta["recipe"],
         "tau": float(record["tau"]),
@@ -304,7 +411,28 @@ def _fd_context(checkpoint: Path) -> Dict[str, Any]:
 @click.option("--run-id", required=True)
 @click.option("--seen-by", default=None, help="Required for the E1 holdout only.")
 @click.option("--out-dir", default=None, type=click.Path(file_okay=False))
-@click.option("--e5-manifest", default=None, type=click.Path(dir_okay=False))
+@click.option(
+    "--analysis-plan",
+    "plan_path",
+    default=None,
+    type=click.Path(dir_okay=False),
+    help=(
+        "Locked runs/selection/analysis_plan.json; its _h sibling must be locked too "
+        "and the plan must register this run id."
+    ),
+)
+@click.option(
+    "--xai-config",
+    default=None,
+    type=click.Path(dir_okay=False),
+    help="Locked configs/xai.yaml (required before any E1-E4 cohort is opened).",
+)
+@click.option(
+    "--run-id-template",
+    default=DEFAULT_RUN_ID_TEMPLATE,
+    show_default=True,
+    help="FD prediction run id; formatted with {winner} and {seed}.",
+)
 @click.option("--batch-size", default=32, type=int, show_default=True)
 @_translate_errors
 def predict_command(
@@ -313,10 +441,12 @@ def predict_command(
     run_id: str,
     seen_by: Optional[str],
     out_dir: Optional[str],
-    e5_manifest: Optional[str],
+    plan_path: Optional[str],
+    xai_config: Optional[str],
+    run_id_template: str,
     batch_size: int,
 ) -> None:
-    """Score one locked cohort with one FD checkpoint (E1-E5: separate authorisation)."""
+    """Score one locked cohort with one FD checkpoint (E1-E4: separate authorisation)."""
     context = _fd_context(Path(checkpoint))
     path = predict_cohort(
         checkpoint,
@@ -325,9 +455,11 @@ def predict_command(
         context["tau"],
         recipe=context["recipe"],
         record_path=context["record_path"],
-        e5_manifest=e5_manifest,
         out_dir=out_dir,
         seen_by=seen_by,
+        plan_path=plan_path,
+        xai_config=xai_config,
+        run_id_template=run_id_template,
         batch_size=batch_size,
     )
     _emit({"predictions": str(path), "tau": context["tau"], "cohort": cohort})
@@ -362,6 +494,16 @@ def xai() -> None:
     help="Torch device; defaults to cuda when available, else cpu.",
 )
 @click.option("--no-faithfulness", is_flag=True, default=False)
+@click.option(
+    "--geometry",
+    "geometry",
+    default=None,
+    type=click.Choice(list(GEOMETRY_RULES)),
+    help=(
+        "Geometry rule for this run only; overrides xai.yaml geometry.head_conv "
+        "without rewriting the config."
+    ),
+)
 @_translate_errors
 def xai_oof_command(
     cv_root: Optional[str],
@@ -370,6 +512,7 @@ def xai_oof_command(
     out_dir: Optional[str],
     device: Optional[str],
     no_faithfulness: bool,
+    geometry: Optional[str],
 ) -> None:
     """Run the OOF XAI pilot on the winner's five fold checkpoints (protokol §9.3-§9.7)."""
     root = Path(cv_root) if cv_root else _root() / "runs" / "cv"
@@ -382,24 +525,45 @@ def xai_oof_command(
             winner=winner,
             device=device,
             faithfulness=not no_faithfulness,
+            geometry=geometry,
         )
     )
 
 
 @xai.command("lock")
 @click.option("--path", "xai_path", default=None, type=click.Path(dir_okay=False))
+@OOF_DIR_OPTION
+@FD_PLAN_OPTION
 @_translate_errors
-def xai_lock_command(xai_path: Optional[str]) -> None:
+def xai_lock_command(
+    xai_path: Optional[str], oof_dir: str, fd_plan_path: Optional[str]
+) -> None:
     """Lock `xai.yaml` once the OOF pilot filled every post-pilot field."""
-    _run_xai_lock(xai_path)
+    _run_xai_lock(xai_path, oof_dir, fd_plan_path)
 
 
 @xai.command("final")
-@click.option("--seed", "seed_values", multiple=True, type=int, help="Repeatable FD seed.")
-@click.option("--seeds", "seeds_text", default=None, help="Comma list, e.g. 11,22,33.")
+@click.option(
+    "--seed",
+    "seed_values",
+    multiple=True,
+    type=int,
+    help="FD seed; the protocol fixes one (repeats are deduplicated).",
+)
+@click.option("--seeds", "seeds_text", default=None, help="Comma list holding the one FD seed, e.g. 11.")
 @click.option("--fd-root", default=None, type=click.Path(file_okay=False))
 @click.option("--xai-config", default=None, type=click.Path(dir_okay=False))
 @click.option("--plan", "plan_path", default=None, type=click.Path(dir_okay=False))
+@click.option(
+    "--analysis-plan",
+    "analysis_plan",
+    default=None,
+    type=click.Path(dir_okay=False),
+    help=(
+        "Locked runs/selection/analysis_plan.json; its _h sibling must be locked too. "
+        "Required before any cohort is opened (same check as `predict`)."
+    ),
+)
 @click.option(
     "--cohorts",
     "cohorts_text",
@@ -412,7 +576,12 @@ def xai_lock_command(xai_path: Optional[str]) -> None:
     default=None,
     help="Torch device; defaults to cuda when available, else cpu.",
 )
-@click.option("--no-faithfulness", is_flag=True, default=False)
+@click.option(
+    "--no-faithfulness",
+    is_flag=True,
+    default=False,
+    help="Smoke only: needs an explicit --out-dir outside outputs/xai_final.",
+)
 @_translate_errors
 def xai_final_command(
     seed_values: Tuple[int, ...],
@@ -420,12 +589,13 @@ def xai_final_command(
     fd_root: Optional[str],
     xai_config: Optional[str],
     plan_path: Optional[str],
+    analysis_plan: Optional[str],
     cohorts_text: str,
     out_dir: Optional[str],
     device: Optional[str],
     no_faithfulness: bool,
 ) -> None:
-    """Score the locked E3/E4 XAI cohorts with every FD seed (separate authorisation)."""
+    """Score the locked E3/E4 XAI cohorts with the one approved FD seed."""
     seeds = list(seed_values) if seed_values else _parse_seeds(seeds_text or "")
     config = Path(xai_config) if xai_config else _configs() / "xai.yaml"
     root = Path(fd_root) if fd_root else _root() / "runs" / "fd"
@@ -438,6 +608,7 @@ def xai_final_command(
             cohorts=cohorts,
             out_dir=out_dir,
             plan_path=plan_path,
+            analysis_plan=analysis_plan,
             device=device,
             faithfulness=not no_faithfulness,
         )
@@ -449,7 +620,7 @@ def xai_final_command(
 
 @cli.group()
 def report() -> None:
-    """Descriptive three-seed summary and the stage-2 analysis plan."""
+    """Descriptive FD-seed summary and the stage-2 analysis plan."""
 
 
 @report.command("seeds")
@@ -459,7 +630,7 @@ def report() -> None:
     "fd_specs",
     multiple=True,
     required=True,
-    help="SEED=PATH of one FD prediction CSV (repeatable).",
+    help="SEED=PATH of the one FD prediction CSV (exactly one).",
 )
 @click.option("--label-column", default="label", show_default=True)
 @click.option("--n-bootstrap", default=2000, type=int, show_default=True)
@@ -474,23 +645,27 @@ def report_seeds_command(
     boot_seed: int,
     out_path: Optional[str],
 ) -> None:
-    """Per-seed AUROC, ΔAUC(FD−B), mean/SD and a mean-Δ bootstrap interval."""
-    fd_csvs: Dict[int, str] = {}
-    for spec in fd_specs:
-        if "=" not in spec:
-            raise click.BadParameter(f"{spec!r} is not SEED=PATH")
-        seed_text, path_text = spec.split("=", 1)
-        try:
-            seed_value = int(seed_text)
-        except ValueError as error:
-            raise click.BadParameter(f"{spec!r}: {seed_text!r} is not a seed") from error
-        fd_csvs[seed_value] = path_text
+    """Descriptive paired AUROC/ΔAUC of the one FD seed with a bootstrap interval."""
+    if len(fd_specs) != 1:
+        raise click.BadParameter(
+            "exactly one --fd SEED=PATH is required; the protocol fixes one FD seed "
+            "(protokol §5.4)"
+        )
+    spec = fd_specs[0]
+    if "=" not in spec:
+        raise click.BadParameter(f"{spec!r} is not SEED=PATH")
+    seed_text, path_text = spec.split("=", 1)
+    try:
+        seed_value = int(seed_text)
+    except ValueError as error:
+        raise click.BadParameter(f"{spec!r}: {seed_text!r} is not a seed") from error
     summary = summarize(
         baseline_csv,
-        fd_csvs,
+        path_text,
         label_column=label_column,
         n_bootstrap=n_bootstrap,
         seed=boot_seed,
+        fd_seed=seed_value,
     )
     if out_path:
         target = Path(out_path)
@@ -529,7 +704,7 @@ def report_seeds_command(
     "--xai-config",
     default=None,
     type=click.Path(dir_okay=False),
-    help="Locked configs/xai.yaml (selected L, blur width, cam threshold).",
+    help="Locked configs/xai.yaml (selected L, cam threshold).",
 )
 @_translate_errors
 def report_plan_command(

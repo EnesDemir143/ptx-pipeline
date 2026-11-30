@@ -10,10 +10,12 @@ import yaml
 from torch.utils.data import Dataset
 
 from sharpness_matters.config.load_config import cfg
+from sharpness_matters.ptx.corrected.frozen import sha256_file
 
+from ptx3.config import compose_recipe, load_candidate, load_common
 from ptx3.lock import LockError, lock_file
 from ptx3.predict import init_exposure_log
-from ptx3.train.cv import run_candidate_cv
+from ptx3.train.cv import init_weights_sha256, run_candidate_cv
 
 REPO_CONFIGS = Path(__file__).resolve().parents[1] / "configs"
 IMG_SIZE = 64
@@ -129,6 +131,16 @@ def test_cv_writes_record_meta_and_cost(tmp_path):
     assert len(meta["recipe_sha256"]) == 64
     assert len(meta["candidate_sha256"]) == 64
     assert isinstance(meta["pretrained_tag"], str) and meta["pretrained_tag"]
+    assert len(meta["init_weights_sha256"]) == 64
+    int(meta["init_weights_sha256"], 16)
+
+    # The run metadata binds the exact record bytes and the frozen fold manifest.
+    manifest_sha256 = sha256_file(manifest_path)
+    assert record["fold_manifest_sha256"] == manifest_sha256
+    assert record["fold_manifest_provenance_version"] == 1
+    assert meta["fold_manifest_sha256"] == manifest_sha256
+    assert Path(meta["fold_manifest_path"]) == manifest_path.resolve()
+    assert meta["cv_record_sha256"] == sha256_file(result["record_path"])
 
     cost = meta["cost"]
     assert len(cost["folds"]) == 2
@@ -244,3 +256,52 @@ def test_missing_exposure_log_is_refused(tmp_path):
             fold_manifest=frame,
             fold_manifest_path=manifest_path,
         )
+
+
+def test_cv_refuses_a_frame_that_is_not_the_hashed_manifest(tmp_path):
+    common_path, candidate_path, logs_dir = _prepare(tmp_path)
+    dataset, frame, manifest_path = _fold_files(tmp_path)
+    other_frame = frame.copy()
+    other_frame["fold"] = 1 - other_frame["fold"]
+    other_path = tmp_path / "other_folds.csv"
+    other_frame.to_csv(other_path, index=False)
+
+    with pytest.raises(RuntimeError, match="fold manifest provenance mismatch"):
+        run_candidate_cv(
+            candidate_path,
+            common_path,
+            out_root=tmp_path / "cv",
+            logs_dir=logs_dir,
+            datasets=(dataset, dataset),
+            trainer_overrides=TRAINER,
+            fold_manifest=frame,
+            fold_manifest_path=other_path,
+        )
+    run_path = tmp_path / "cv" / "D01" / "D01_64_logs"
+    assert not (run_path / "cv_record.json").exists()
+    assert not (run_path / "run_meta.json").exists()
+
+
+def test_init_weights_hash_covers_the_pretrained_body_only():
+    from ptx3.model.classifier import PTXClassifier
+
+    common = load_common(REPO_CONFIGS / "common.yaml")
+    candidate = load_candidate(REPO_CONFIGS / "candidates" / "D01.yaml")
+    recipe = compose_recipe(common, candidate).to_dict()
+    recipe["img_size"] = IMG_SIZE
+    model = PTXClassifier(recipe, pos_weight=1.0, pretrained=False)
+    baseline = init_weights_sha256(model.net)
+    assert len(baseline) == 64
+    int(baseline, 16)
+
+    # The head is seeded per run, so it must not participate in the shared start.
+    with torch.no_grad():
+        for parameter in model.net.head.parameters():
+            parameter.add_(1.0)
+    assert init_weights_sha256(model.net) == baseline
+
+    # A body weight change must change the digest.
+    with torch.no_grad():
+        next(model.net.backbone.parameters()).view(-1)[0].add_(1.0)
+    assert init_weights_sha256(model.net) != baseline
+

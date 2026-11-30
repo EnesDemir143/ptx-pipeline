@@ -1,16 +1,25 @@
-"""Faithfulness: ROAD and deletion/insertion on the input grid (protocol §9.6).
+"""Faithfulness: ROAD and deletion/insertion on the input grid (protocol §9.5).
 
 Both metrics perturb the image itself, so the CAM they consume must be on the input grid
 (``geometry.to_input_grid`` moves it there with the configured rule).
 
 Scores are the sigmoid probability of the single logit, the quantity the deployment rule
-``prob >= tau`` acts on (§7.4). Sigmoid is monotone, so ROAD's percentile ranking of the
+``prob >= tau`` acts on (§5.3). Sigmoid is monotone, so ROAD's percentile ranking of the
 CAM is unchanged; only the unit of the reported difference changes, from logit to
 probability, which keeps ``road_morf``/``road_lerf`` comparable with the deletion and
 insertion curves of the same image.
+
+ROAD's linear imputer adds ``noise * randn`` to the reconstructed pixels, i.e. it draws
+from the global torch RNG. That draw is made reproducible here: the seed is derived from
+``(base seed, image_id, percentile)`` with SHA-256, so the same image gets the same noise
+under every method and in either call order, and the global RNG state is left untouched
+(``torch.random.fork_rng``). The same seed on a different mask size does **not** inject
+the same pixel noise, because the noise vector's length is the number of masked pixels;
+this is a documented property of the imputer, not something the seeding removes.
 """
 
-from typing import Dict, Sequence
+import hashlib
+from typing import Any, Dict, List, Sequence
 
 import numpy as np
 import torch
@@ -61,46 +70,124 @@ def _check_cams(cams: np.ndarray, x: torch.Tensor) -> np.ndarray:
     return array
 
 
+def road_noise_seed(base_seed: int, image_id: str, percentile: float) -> int:
+    """Deterministic ROAD imputation-noise seed for one image and percentile.
+
+    The material is SHA-256 based, not Python's ``hash()`` (which depends on
+    ``PYTHONHASHSEED``). MoRF and LeRF use the same seed for the same image and
+    percentile because the seed does not encode the perturbation direction.
+    """
+    if isinstance(base_seed, bool) or not isinstance(base_seed, int):
+        raise TypeError(f"base_seed must be an int, got {base_seed!r}")
+    material = "road|{}|{}|{:.6f}".format(
+        int(base_seed), str(image_id), float(percentile)
+    )
+    digest = hashlib.sha256(material.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") >> 1
+
+
+def _rng_devices(net: torch.nn.Module) -> List[int]:
+    """CUDA device index whose RNG ``fork_rng`` must restore (empty for CPU)."""
+    device = _net_device(net)
+    if device.type != "cuda":
+        return []
+    index = device.index
+    if index is None:
+        index = torch.cuda.current_device()
+    return [int(index)]
+
+
+def _seed_rngs(noise_seed: int, devices: List[int]) -> None:
+    """Seed the CPU generator and the forked CUDA devices only.
+
+    ``torch.manual_seed`` would also reseed every CUDA device, including ones
+    ``fork_rng`` does not restore; these two calls touch exactly the RNGs inside the
+    ``fork_rng`` scope.
+    """
+    torch.random.default_generator.manual_seed(noise_seed)
+    for index in devices:
+        torch.cuda.default_generators[index].manual_seed(noise_seed)
+
+
+def _seeded_road(
+    metric: Any,
+    noise_seed: int,
+    devices: List[int],
+    batch: torch.Tensor,
+    cams: np.ndarray,
+    target: Any,
+    net: InferenceNet,
+) -> float:
+    """One seeded ROAD call; the global torch RNG state is restored afterwards."""
+    with torch.random.fork_rng(devices=devices):
+        _seed_rngs(noise_seed, devices)
+        score = metric(batch, cams, [target], net)
+    return float(np.asarray(score, dtype=np.float64).reshape(-1)[0])
+
+
 def road_scores(
     net: InferenceNet,
     x: torch.Tensor,
     cams_input_grid: np.ndarray,
     percentiles: Sequence[float],
+    seed: int,
+    image_ids: Sequence[str],
 ) -> Dict[str, np.ndarray]:
     """ROAD MoRF/LeRF probability differences, one value per image.
 
     Each percentile removes that share of pixels (most or least relevant first) and
     imputes them; the reported value is ``prob(perturbed) - prob(original)``, averaged
     over the requested percentiles (grad-cam's ``ROAD*FirstAverage`` definition).
+
+    Images are scored one at a time under their own derived seed, so a batch call and
+    separate single-image calls agree and the result never depends on call order.
     """
     values = [float(percentile) for percentile in percentiles]
     if not values:
         raise ValueError("at least one ROAD percentile is required")
     cams = _check_cams(np.asarray(cams_input_grid), x)
     batch = x.detach().to(device=_net_device(net), dtype=torch.float32)
-    targets = [_ProbabilityTarget() for _ in range(batch.shape[0])]
+    ids = [str(image_id) for image_id in image_ids]
+    if len(ids) != int(batch.shape[0]):
+        raise ValueError(
+            f"image_ids must name every image: got {len(ids)} for "
+            f"{int(batch.shape[0])} image(s)"
+        )
+    devices = _rng_devices(net)
     was_training = net.training
     net.eval()
     try:
-        most = [
-            np.asarray(
-                ROADMostRelevantFirst(percentile=value)(batch, cams, targets, net),
-                dtype=np.float64,
-            ).reshape(-1)
-            for value in values
-        ]
-        least = [
-            np.asarray(
-                ROADLeastRelevantFirst(percentile=value)(batch, cams, targets, net),
-                dtype=np.float64,
-            ).reshape(-1)
-            for value in values
-        ]
+        most = np.empty((len(values), len(ids)), dtype=np.float64)
+        least = np.empty((len(values), len(ids)), dtype=np.float64)
+        for index, image_id in enumerate(ids):
+            image = batch[index : index + 1]
+            cam = cams[index : index + 1]
+            target = _ProbabilityTarget()
+            for position, value in enumerate(values):
+                noise_seed = road_noise_seed(seed, image_id, value)
+                most[position, index] = _seeded_road(
+                    ROADMostRelevantFirst(percentile=value),
+                    noise_seed,
+                    devices,
+                    image,
+                    cam,
+                    target,
+                    net,
+                )
+                least[position, index] = _seeded_road(
+                    ROADLeastRelevantFirst(percentile=value),
+                    noise_seed,
+                    devices,
+                    image,
+                    cam,
+                    target,
+                    net,
+                )
     finally:
         net.train(was_training)
     return {
-        "road_morf": np.mean(np.stack(most, axis=0), axis=0),
-        "road_lerf": np.mean(np.stack(least, axis=0), axis=0),
+        "road_morf": np.mean(most, axis=0),
+        "road_lerf": np.mean(least, axis=0),
     }
 
 

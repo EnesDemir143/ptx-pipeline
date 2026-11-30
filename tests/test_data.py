@@ -31,12 +31,9 @@ def _manifest(name):
 def test_cohort_names_are_the_locked_rows():
     assert COHORTS == (
         "holdout",
-        "vindr_test",
         "vindr_wide",
         "chexlocalize",
         "ptx498",
-        "ood_reference_like",
-        "ood_clean",
     )
 
 
@@ -45,19 +42,21 @@ def test_unknown_cohort_raises(recipe):
         build_cohort("siim_dev", recipe)
 
 
-def test_ood_modes_require_the_e5_manifest(recipe):
-    for name in ("ood_reference_like", "ood_clean"):
-        with pytest.raises(ValueError, match="E5 manifest"):
+def test_removed_e5_and_standalone_vindr_test_cohorts_are_rejected(recipe):
+    # E5 rows are no longer registered, and E2 is the split == "test" subset of the
+    # E2-wide predictions, never a separately built cohort.
+    for name in ("vindr_test", "ood_reference_like", "ood_clean"):
+        with pytest.raises(ValueError, match="Invalid validation mode"):
             build_cohort(name, recipe)
 
 
 @pytest.mark.real_data
-def test_vindr_cohorts_raise_without_frozen_manifests(recipe):
-    # The VinDr DICOMs and the E2/E2-wide frozen manifests are not present; stage 2's
-    # own load_frozen error must reach the caller (never swallowed, never rebuilt).
-    for name in ("vindr_test", "vindr_wide"):
-        with pytest.raises(RuntimeError):
-            build_cohort(name, recipe)
+def test_wide_cohort_raises_without_its_frozen_manifest(recipe):
+    # The VinDr DICOMs are present on this machine, but the E2-wide frozen manifest
+    # (vindr_wide.csv plus its .sha256/.record.json) is not; stage 2's own load_frozen
+    # error must reach the caller (never swallowed, never rebuilt).
+    with pytest.raises(RuntimeError):
+        build_cohort("vindr_wide", recipe)
 
 
 @pytest.mark.real_data
@@ -73,27 +72,6 @@ def test_dev_datasets_ids_match_fold_manifest(recipe):
     item = train_ds[0]
     assert tuple(item["data"].shape) == (1, 512, 512)
     assert item["label"].dtype == torch.long
-
-
-@pytest.mark.real_data
-def test_e5_cohort_concatenates_vin_and_ptx498(recipe):
-    # Canonical E5 reference-like manifest + PTX-498 cohort; the VinDr DICOMs are not
-    # needed to build the cohort (only to read an item), so this is construction-only.
-    vin_manifest = Path(manifest_dir()) / "reference_like_combined.csv"
-    vin_frame = _manifest("reference_like_combined.csv")
-    cohort = build_cohort(
-        "ood_reference_like", recipe, e5_manifest=str(vin_manifest)
-    )
-    n_vin = len(vin_frame)
-    assert cohort.ids[:n_vin] == [str(value) for value in vin_frame["image_id"]]
-    assert cohort.ids[n_vin:] == build_cohort("ptx498", recipe).ids
-    assert cohort.sources[:n_vin] == ["vindr"] * n_vin
-    assert cohort.sources[n_vin:] == ["ptx498"] * 498
-    assert int(cohort.labels[:n_vin].sum()) == int(
-        vin_frame["label"].to_numpy().astype(int).sum()
-    )
-    assert int(cohort.labels[n_vin:].sum()) == 498
-    assert cohort.label_columns == ["label"]
 
 
 @pytest.mark.real_data

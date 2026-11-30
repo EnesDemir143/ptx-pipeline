@@ -87,6 +87,32 @@ def test_random_pair_ssim_reference():
         random_pair_ssim(maps, 0, seed=0)
 
 
+def test_random_pair_ssim_reads_only_sampled_pairs():
+    """A lazy container (len + getitem only) is read twice per pair, with equal values."""
+
+    class LazyMaps:
+        def __init__(self, arrays):
+            self._arrays = list(arrays)
+            self.reads = 0
+
+        def __len__(self):
+            return len(self._arrays)
+
+        def __getitem__(self, index):
+            self.reads += 1
+            return self._arrays[index]
+
+        def __iter__(self):
+            raise AssertionError("random_pair_ssim must not iterate the maps")
+
+    rng = np.random.RandomState(0)
+    arrays = [rng.rand(32, 32).astype(np.float32) for _ in range(7)]
+    expected = random_pair_ssim(arrays, 5, seed=7)
+    lazy = LazyMaps(arrays)
+    assert random_pair_ssim(lazy, 5, seed=7) == expected
+    assert lazy.reads <= 2 * 5
+
+
 def test_ssim_of_a_map_with_itself_is_one():
     rng = np.random.RandomState(3)
     map_array = rng.rand(9, 9).astype(np.float32)

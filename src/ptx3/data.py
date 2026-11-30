@@ -24,7 +24,6 @@ from torch.utils.data import ConcatDataset
 
 from sharpness_matters.config.load_config import cfg
 from sharpness_matters.ptx.corrected.eval_manifests import (
-    load_e5_manifest,
     verify_dataset_against_frozen,
 )
 from sharpness_matters.ptx.corrected.frozen import (
@@ -44,7 +43,6 @@ from sharpness_matters.ptx.corrected.make_siim_holdout import (
     load_and_verify_holdout,
 )
 from sharpness_matters.ptx.corrected.make_vindr_test import (
-    MANIFEST_NAME as VINDR_TEST_MANIFEST,
     WIDE_COLUMNS as VINDR_WIDE_COLUMNS,
     WIDE_MANIFEST_NAME as VINDR_WIDE_MANIFEST,
     WIDE_SPLITS,
@@ -58,15 +56,13 @@ from sharpness_matters.ptx.datasets.vin_dataset import VinDataset
 
 from .transforms import build_eval_transform, build_train_transform
 
-# Locked evaluation rows (§6.4 / §6.5); the E5 variants are separate runs.
+# Locked evaluation rows (§4.4): E1, E2-wide, E3 and E4. E2 is the
+# split == "test" subset of the same E2-wide predictions, never a separate run.
 COHORTS: Tuple[str, ...] = (
     "holdout",
-    "vindr_test",
     "vindr_wide",
     "chexlocalize",
     "ptx498",
-    "ood_reference_like",
-    "ood_clean",
 )
 
 
@@ -154,14 +150,12 @@ def dev_datasets(recipe: Union[Dict[str, Any], Any]) -> Tuple[Any, Any]:
 def build_cohort(
     name: str,
     recipe: Union[Dict[str, Any], Any],
-    e5_manifest: Optional[Union[str, Path]] = None,
     record: Optional[Dict[str, Any]] = None,
 ) -> Cohort:
     """Build one locked cohort exactly as stage 2's evaluator does (no inference).
 
-    ``e5_manifest`` is required for the two E5 modes (stage 2 refuses to guess the ID
-    set); ``record`` is the CV record of the checkpoint being evaluated and is only
-    used for the holdout, where stage 2 proves the cohort is the development split's
+    ``record`` is the CV record of the checkpoint being evaluated and is only used
+    for the holdout, where stage 2 proves the cohort is the development split's
     complement. Without a record the frozen holdout manifest is hash-verified and its
     order/labels are still checked against the loader.
     """
@@ -218,44 +212,6 @@ def build_cohort(
             )
         labels = np.asarray([int(dataset.labels[i]) for i in ids], dtype=int)
         sources = ["siim_acr"] * len(ids)
-    elif name in ("ood_reference_like", "ood_clean"):
-        if not e5_manifest:
-            raise ValueError(
-                f"validation_mode={name} needs the E5 manifest path "
-                "(reference-like and clean are different ID sets)"
-            )
-        e5_path, e5_frame = load_e5_manifest(name, e5_manifest, manifest_dir())
-        vin_ds = VinDataset(
-            manifest_csv=str(e5_path), img_size=img_size, transform=transform
-        )
-        verify_dataset_against_frozen(vin_ds, e5_frame, what=f"{name} VinDr cohort")
-        ptx_ds = OODTestDataset(img_size=img_size, transform=transform)
-        dataset = ConcatDataset([vin_ds, ptx_ds])
-        ids = [str(value) for value in vin_ds.image_ids] + [
-            str(value) for value in ptx_ds.image_ids
-        ]
-        sources = ["vindr"] * len(vin_ds.image_ids) + ["ptx498"] * len(
-            ptx_ds.image_ids
-        )
-        labels = np.asarray(
-            [int(vin_ds.labels[i]) for i in vin_ds.image_ids]
-            + [1] * len(ptx_ds.image_ids),
-            dtype=int,
-        )
-    elif name == "vindr_test":
-        # §4.4 E2: official test split only; no PTX-498 images are mixed in.
-        manifest_csv = Path(manifest_dir()) / VINDR_TEST_MANIFEST
-        frozen_test = load_frozen(manifest_csv)
-        dataset = VinDataset(
-            manifest_csv=str(manifest_csv),
-            root_dir=str(cfg.ptx.vindr.test_root_dir),
-            img_size=img_size,
-            transform=transform,
-        )
-        verify_dataset_against_frozen(dataset, frozen_test, what="VinDr test cohort")
-        ids = [str(value) for value in dataset.image_ids]
-        sources = ["vindr_test"] * len(ids)
-        labels = np.asarray([int(dataset.labels[i]) for i in ids], dtype=int)
     elif name == "chexlocalize":
         # §4.4 E4: split and patient_id are kept so val/test/combined counts and
         # patient clustering stay visible.

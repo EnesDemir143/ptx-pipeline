@@ -176,19 +176,26 @@ def independent_randomization(
 def random_pair_ssim(
     maps: Sequence[np.ndarray], n_pairs: int, seed: int, ssim_grid: int = 64
 ) -> float:
-    """Mean SSIM between ``n_pairs`` random pairs of different images' maps."""
+    """Mean SSIM between ``n_pairs`` random pairs of different images' maps.
+
+    ``maps`` is only measured (``len``) and indexed (``maps[i]``), so a lazy container
+    that reads one map per access can be passed: only the two sampled maps of a pair are
+    held at a time, instead of every map (the OOF pilot's ~2,100 GT-grid maps would cost
+    ~8 GB). The sampling order, seed use and values are identical to materialising the
+    whole sequence first.
+    """
     count = int(n_pairs)
     if count < 1:
         raise ValueError(f"n_pairs must be positive, got {n_pairs}")
-    arrays = [_as_2d(value) for value in maps]
-    if len(arrays) < 2:
+    total = len(maps)
+    if total < 2:
         raise ValueError("random_pair_ssim needs at least two maps")
     rng = np.random.RandomState(int(seed))
     values: List[float] = []
     for _ in range(count):
-        first = int(rng.randint(len(arrays)))
-        second = int(rng.randint(len(arrays) - 1))
+        first = int(rng.randint(total))
+        second = int(rng.randint(total - 1))
         if second >= first:
             second += 1
-        values.append(ssim_maps(arrays[first], arrays[second], ssim_grid))
+        values.append(ssim_maps(maps[first], maps[second], ssim_grid))
     return float(np.mean(values))

@@ -28,7 +28,13 @@ def _hash_path(path: Path) -> Path:
 def _recorded_digest(hash_file: Path) -> Optional[str]:
     if not hash_file.is_file():
         return None
-    return hash_file.read_text(encoding="utf-8").split()[0]
+    tokens = hash_file.read_text(encoding="utf-8").split()
+    if not tokens:
+        raise LockError(
+            f"{hash_file}: the lock file is empty, so it records no digest; refusing "
+            "to guess whether the file was ever locked"
+        )
+    return tokens[0]
 
 
 def lock_file(path: Union[str, Path]) -> str:
@@ -73,12 +79,20 @@ def require_locked(path: Union[str, Path]) -> str:
 def write_once_json(path: Union[str, Path], obj: Any) -> str:
     """Write `obj` as canonical JSON once and lock it; different content raises.
 
-    Same content is a no-op (the hash file is completed if it is missing). Returns
-    the SHA-256 of the written file.
+    Same content is a no-op (the hash file is completed if it is missing). A
+    `.sha256` whose record file is gone is refused rather than overwritten: the
+    lock is the evidence that a record existed, so a new payload must not silently
+    replace it. Returns the SHA-256 of the written file.
     """
     path = Path(path)
     payload = json.dumps(obj, indent=2, sort_keys=True) + "\n"
     hash_file = _hash_path(path)
+    if not path.is_file() and hash_file.exists():
+        raise LockError(
+            f"{path}: {hash_file.name} exists but the record file is missing; the "
+            "record was deleted or never written. Refusing to write a new record "
+            "over an old lock (restore the record or rerun under a new run id)"
+        )
     if path.is_file():
         existing = path.read_text(encoding="utf-8")
         if existing != payload:

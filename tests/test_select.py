@@ -1,6 +1,7 @@
 """V3 (part 3): candidate selection -- ranking key, opening rules, FD plan."""
 
 import copy
+import hashlib
 import json
 from pathlib import Path
 
@@ -10,7 +11,10 @@ import yaml
 from sharpness_matters.ptx.corrected.frozen import sha256_file
 
 from ptx3.config import (
+    ConfigError,
     Recipe,
+    candidate_lock_path,
+    candidates_lock_payload,
     compose_recipe,
     load_candidate,
     load_common,
@@ -60,19 +64,34 @@ def _recipes() -> dict:
     return recipes
 
 
+def _write_manifest(tmp_path: Path) -> Path:
+    path = tmp_path / "fold_manifest.csv"
+    path.write_text(
+        "image_id,label,fold\nimg-01,1,0\nimg-02,0,1\n", encoding="utf-8"
+    )
+    return path
+
+
 def _write_fake_run(
     cv_root: Path,
     candidate_id: str,
     s_h: float,
     cost_total: float,
     recipe: dict,
+    manifest_path: Path,
     best_epochs=(1, 1),
     tau: float = 0.3,
     img_size: int = 64,
     common_sha256: str = None,
+    init_sha256: str = None,
+    pretrained_tag: str = None,
 ):
-    run_path = cv_root / candidate_id / "{}_64_logs".format(candidate_id)
+    run_path = cv_root / candidate_id / "{}_{}_logs".format(candidate_id, img_size)
     run_path.mkdir(parents=True, exist_ok=True)
+    # The metadata recipe must name the same identity and split as the record.
+    recipe["img_size"] = int(img_size)
+    recipe["cv"]["k_folds"] = len(best_epochs)
+    manifest_sha256 = sha256_file(manifest_path)
     folds = []
     cost_folds = []
     for index, epoch in enumerate(best_epochs):
@@ -93,6 +112,8 @@ def _write_fake_run(
         )
         cost_folds.append(
             {
+                "fold": index,
+                "best_epoch": int(epoch),
                 "optimizer_steps": 6,
                 "n_trainable_params": 1000,
                 "train_seconds": 1.0,
@@ -104,7 +125,7 @@ def _write_fake_run(
         "model_name": candidate_id,
         "img_size": img_size,
         "k_folds": len(best_epochs),
-        "fold_manifest_sha256": "0" * 64,
+        "fold_manifest_sha256": manifest_sha256,
         "fold_manifest_provenance_version": 1,
         "folds": folds,
         "S_h": float(s_h),
@@ -113,15 +134,34 @@ def _write_fake_run(
         "target_sensitivity": 0.95,
         "oof_csv": "oof_predictions.csv",
     }
-    (run_path / "cv_record.json").write_text(json.dumps(record), encoding="utf-8")
+    record_path = run_path / "cv_record.json"
+    record_path.write_text(json.dumps(record), encoding="utf-8")
     meta = {
         "candidate_id": candidate_id,
         "recipe": recipe,
         "recipe_sha256": recipe_sha256(recipe),
         "common_sha256": common_sha256 or sha256_file(REPO_CONFIGS / "common.yaml"),
-        "candidate_sha256": "2" * 64,
-        "pretrained_tag": None,
+        "candidate_sha256": (
+            sha256_file(REPO_CONFIGS / "candidates" / f"{candidate_id}.yaml")
+            if candidate_id in BASE_CANDIDATES
+            else "2" * 64
+        ),
+        "pretrained_tag": (
+            pretrained_tag
+            if pretrained_tag is not None
+            else "imagenet-{}".format(recipe["backbone"])
+        ),
+        "init_weights_sha256": (
+            init_sha256
+            if init_sha256 is not None
+            else hashlib.sha256(
+                "init:{}".format(candidate_id).encode("utf-8")
+            ).hexdigest()
+        ),
         "effective_pos_weight": [1.0] * len(best_epochs),
+        "fold_manifest_sha256": manifest_sha256,
+        "fold_manifest_path": str(manifest_path.resolve()),
+        "cv_record_sha256": sha256_file(record_path),
         "cost": {
             "rule": "optimizer_steps_x_params",
             "folds": cost_folds,
@@ -134,10 +174,16 @@ def _write_fake_run(
 
 def _configs(tmp_path: Path) -> Path:
     configs_dir = tmp_path / "configs"
-    (configs_dir / "candidates").mkdir(parents=True, exist_ok=True)
+    candidates = configs_dir / "candidates"
+    candidates.mkdir(parents=True, exist_ok=True)
     common = (REPO_CONFIGS / "common.yaml").read_text(encoding="utf-8")
     (configs_dir / "common.yaml").write_text(common, encoding="utf-8")
     lock_file(configs_dir / "common.yaml")
+    for source in sorted((REPO_CONFIGS / "candidates").glob("*.yaml")):
+        (candidates / source.name).write_bytes(source.read_bytes())
+    write_once_json(
+        candidate_lock_path(configs_dir), candidates_lock_payload(candidates)
+    )
     return configs_dir
 
 
@@ -146,6 +192,7 @@ def _tree(tmp_path: Path, scores: dict, costs: dict = None, folds: dict = None):
     costs = costs or {}
     folds = folds or {}
     cv_root = tmp_path / "cv"
+    manifest_path = _write_manifest(tmp_path)
     for candidate_id in BASE_CANDIDATES:
         _write_fake_run(
             cv_root,
@@ -153,6 +200,7 @@ def _tree(tmp_path: Path, scores: dict, costs: dict = None, folds: dict = None):
             scores[candidate_id],
             costs.get(candidate_id, 5000),
             recipes[candidate_id],
+            manifest_path,
             best_epochs=folds.get(candidate_id, (1, 1)),
         )
     return cv_root, recipes
@@ -185,6 +233,9 @@ def test_round1_opens_d11_when_d07_wins(tmp_path):
     on_disk = json.loads((tmp_path / "selection" / "round1.json").read_text())
     assert on_disk["opened"] == ["D11"]
     assert on_disk["ranking"][0] == "D07"
+    for candidate, digest in on_disk["cv_record_sha256"].items():
+        record_path = on_disk["candidates"][candidate]["record_path"]
+        assert digest == sha256_file(Path(record_path))
 
     # Same records -> same payload, same generated config, no write-once conflict.
     assert round1(cv_root, configs_dir, tmp_path / "selection") == payload
@@ -277,8 +328,16 @@ def test_round1_d13_keeps_d10_deviations(tmp_path):
     recipes["D10"]["deviations"] = [deviation]
     recipes["D10"]["train"]["batch_size"] = 4
     cv_root = tmp_path / "cv"
+    manifest_path = _write_manifest(tmp_path)
     for candidate_id in BASE_CANDIDATES:
-        _write_fake_run(cv_root, candidate_id, scores[candidate_id], 5000, recipes[candidate_id])
+        _write_fake_run(
+            cv_root,
+            candidate_id,
+            scores[candidate_id],
+            5000,
+            recipes[candidate_id],
+            manifest_path,
+        )
     configs_dir = _configs(tmp_path)
 
     payload = round1(cv_root, configs_dir, tmp_path / "selection")
@@ -296,7 +355,15 @@ def test_round1_refuses_runs_trained_under_another_common_config(tmp_path):
     other = cv_root / "D04" / "D04_64_logs"
     for name in ("run_meta.json", "run_meta.json.sha256", "cv_record.json"):
         (other / name).unlink()
-    _write_fake_run(cv_root, "D04", 0.5, 5000, recipes["D04"], common_sha256="f" * 64)
+    _write_fake_run(
+        cv_root,
+        "D04",
+        0.5,
+        5000,
+        recipes["D04"],
+        _write_manifest(tmp_path),
+        common_sha256="f" * 64,
+    )
     configs_dir = _configs(tmp_path)
 
     with pytest.raises(RuntimeError, match="D04"):
@@ -313,7 +380,7 @@ def test_final_computes_e_fd_and_locks_the_plan(tmp_path):
     configs_dir = _configs(tmp_path)
     seeds_path = configs_dir / "fd_seeds.yaml"
     seeds_path.write_text(
-        yaml.safe_dump({"status": "approved", "seeds": [11, 22, 33]}), encoding="utf-8"
+        yaml.safe_dump({"status": "approved", "seeds": [11]}), encoding="utf-8"
     )
     lock_file(seeds_path)
     round1(cv_root, configs_dir, tmp_path / "selection")
@@ -324,7 +391,7 @@ def test_final_computes_e_fd_and_locks_the_plan(tmp_path):
     assert plan["best_epochs"] == [12, 15, 14, 13, 17]
     assert plan["e_fd"] == 15  # ceil(71 / 5) with 1-based best epochs
     assert plan["tau"] == pytest.approx(0.3)
-    assert plan["seeds"] == [11, 22, 33]
+    assert plan["seeds"] == [11]
     assert plan["opened"] == []
     # 6 optimizer steps per fold over `stopped_epoch = best_epoch + 1` epochs, averaged
     assert plan["steps_per_epoch_cv"] == pytest.approx(
@@ -334,7 +401,120 @@ def test_final_computes_e_fd_and_locks_the_plan(tmp_path):
     plan_path = tmp_path / "selection" / "fd_plan.json"
     assert plan_path.is_file()
     assert (Path(str(plan_path) + ".sha256")).is_file()
+    assert plan["winner_record_sha256"] == sha256_file(Path(plan["winner_record"]))
+    assert plan["winner_record_sha256"] == plan["cv_runs_sha256"]["D01"]
+    # The plan carries the winner's locked pretrained start, straight from run_meta.
+    winner_meta = json.loads(
+        (Path(plan["winner_record"]).parent / "run_meta.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert plan["init_weights_sha256"] == winner_meta["init_weights_sha256"]
+    assert plan["pretrained_tag"] == winner_meta["pretrained_tag"]
+    assert len(plan["init_weights_sha256"]) == 64
+    int(plan["init_weights_sha256"], 16)
+    assert isinstance(plan["pretrained_tag"], str) and plan["pretrained_tag"]
+    assert set(plan["cv_runs_sha256"]) == set(plan["cv_runs"])
+    for candidate, record_path in plan["cv_runs"].items():
+        assert plan["cv_runs_sha256"][candidate] == sha256_file(Path(record_path))
     assert load_run(cv_root, "D01")["record"]["S_h"] == pytest.approx(0.91)
+
+
+def _edit_winner_meta(run_path: Path, edit) -> None:
+    """Rewrite the winner's locked run_meta (edit the dict) and refit its lock."""
+    meta_path = run_path / "run_meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    edit(meta)
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    Path(str(meta_path) + ".sha256").unlink()
+    lock_file(meta_path)
+
+
+def test_final_refuses_a_winner_without_an_init_weights_hash(tmp_path):
+    scores = {candidate: 0.3 for candidate in BASE_CANDIDATES}
+    scores["D01"] = 0.91
+    cv_root, _ = _tree(tmp_path, scores)
+    configs_dir = _configs(tmp_path)
+    seeds_path = configs_dir / "fd_seeds.yaml"
+    seeds_path.write_text(
+        yaml.safe_dump({"status": "approved", "seeds": [11]}), encoding="utf-8"
+    )
+    lock_file(seeds_path)
+    round1(cv_root, configs_dir, tmp_path / "selection")
+    _edit_winner_meta(
+        cv_root / "D01" / "D01_64_logs", lambda meta: meta.pop("init_weights_sha256")
+    )
+
+    with pytest.raises(RuntimeError, match="init_weights_sha256"):
+        final(cv_root, configs_dir, seeds_path, tmp_path / "selection")
+    assert not (tmp_path / "selection" / "fd_plan.json").exists()
+
+
+def test_final_refuses_a_winner_without_a_pretrained_tag(tmp_path):
+    scores = {candidate: 0.3 for candidate in BASE_CANDIDATES}
+    scores["D01"] = 0.91
+    cv_root, _ = _tree(tmp_path, scores)
+    configs_dir = _configs(tmp_path)
+    seeds_path = configs_dir / "fd_seeds.yaml"
+    seeds_path.write_text(
+        yaml.safe_dump({"status": "approved", "seeds": [11]}), encoding="utf-8"
+    )
+    lock_file(seeds_path)
+    round1(cv_root, configs_dir, tmp_path / "selection")
+    _edit_winner_meta(
+        cv_root / "D01" / "D01_64_logs", lambda meta: meta.update(pretrained_tag=None)
+    )
+
+    with pytest.raises(RuntimeError, match="pretrained_tag"):
+        final(cv_root, configs_dir, seeds_path, tmp_path / "selection")
+    assert not (tmp_path / "selection" / "fd_plan.json").exists()
+
+
+def test_final_rejects_a_non_hex_init_weights_hash(tmp_path):
+    scores = {candidate: 0.3 for candidate in BASE_CANDIDATES}
+    scores["D01"] = 0.91
+    cv_root, _ = _tree(tmp_path, scores)
+    configs_dir = _configs(tmp_path)
+    seeds_path = configs_dir / "fd_seeds.yaml"
+    seeds_path.write_text(
+        yaml.safe_dump({"status": "approved", "seeds": [11]}), encoding="utf-8"
+    )
+    lock_file(seeds_path)
+    round1(cv_root, configs_dir, tmp_path / "selection")
+    _edit_winner_meta(
+        cv_root / "D01" / "D01_64_logs",
+        lambda meta: meta.update(init_weights_sha256="z" * 64),
+    )
+
+    with pytest.raises(RuntimeError, match="not a SHA-256 hex digest"):
+        final(cv_root, configs_dir, seeds_path, tmp_path / "selection")
+    assert not (tmp_path / "selection" / "fd_plan.json").exists()
+
+
+def test_final_never_rewrites_a_plan_after_the_start_changed(tmp_path):
+    scores = {candidate: 0.3 for candidate in BASE_CANDIDATES}
+    scores["D01"] = 0.91
+    cv_root, _ = _tree(tmp_path, scores)
+    configs_dir = _configs(tmp_path)
+    seeds_path = configs_dir / "fd_seeds.yaml"
+    seeds_path.write_text(
+        yaml.safe_dump({"status": "approved", "seeds": [11]}), encoding="utf-8"
+    )
+    lock_file(seeds_path)
+    round1(cv_root, configs_dir, tmp_path / "selection")
+    final(cv_root, configs_dir, seeds_path, tmp_path / "selection")
+    plan_path = tmp_path / "selection" / "fd_plan.json"
+    locked_bytes = plan_path.read_bytes()
+
+    # The winner's metadata is re-locked with another start; `final` may not replace
+    # a plan that already binds the old one (the plan is write-once).
+    _edit_winner_meta(
+        cv_root / "D01" / "D01_64_logs",
+        lambda meta: meta.update(init_weights_sha256="f" * 64),
+    )
+    with pytest.raises(LockError, match="write-once"):
+        final(cv_root, configs_dir, seeds_path, tmp_path / "selection")
+    assert plan_path.read_bytes() == locked_bytes
 
 
 def test_final_refuses_an_opened_candidate_without_a_run(tmp_path):
@@ -348,7 +528,12 @@ def test_final_refuses_an_opened_candidate_without_a_run(tmp_path):
     lock_file(seeds_path)
     write_once_json(
         tmp_path / "selection" / "round1.json",
-        {"opened": ["D11"], "ranking": ["D01"], "h1": "D01"},
+        {
+            "opened": ["D11"],
+            "ranking": ["D01"],
+            "h1": "D01",
+            "fold_manifest_sha256": sha256_file(tmp_path / "fold_manifest.csv"),
+        },
     )
 
     with pytest.raises(RuntimeError, match="D11"):
@@ -375,3 +560,202 @@ def test_final_needs_round1_first(tmp_path):
     cv_root, _ = _tree(tmp_path, {candidate: 0.3 for candidate in BASE_CANDIDATES})
     with pytest.raises(RuntimeError, match="round1"):
         final(cv_root, _configs(tmp_path), None, tmp_path / "selection")
+
+
+def test_final_refuses_a_multi_seed_fd_config(tmp_path):
+    scores = {candidate: 0.3 for candidate in BASE_CANDIDATES}
+    scores["D01"] = 0.91
+    cv_root, _ = _tree(tmp_path, scores)
+    configs_dir = _configs(tmp_path)
+    seeds_path = configs_dir / "fd_seeds.yaml"
+    seeds_path.write_text(
+        yaml.safe_dump({"status": "approved", "seeds": [11, 22, 33]}), encoding="utf-8"
+    )
+    lock_file(seeds_path)
+    round1(cv_root, configs_dir, tmp_path / "selection")
+
+    with pytest.raises(ConfigError, match="one FD seed"):
+        final(cv_root, configs_dir, seeds_path, tmp_path / "selection")
+    assert not (tmp_path / "selection" / "fd_plan.json").exists()
+
+
+def test_round1_requires_the_candidate_lock(tmp_path):
+    cv_root, _ = _tree(tmp_path, {candidate: 0.5 for candidate in BASE_CANDIDATES})
+    configs_dir = _configs(tmp_path)
+    lock_path = candidate_lock_path(configs_dir)
+    lock_path.unlink()
+    Path(str(lock_path) + ".sha256").unlink()
+
+    with pytest.raises(RuntimeError, match="not locked"):
+        round1(cv_root, configs_dir, tmp_path / "selection")
+
+
+def test_round1_refuses_a_candidate_changed_after_locking(tmp_path):
+    scores = {candidate: 0.5 for candidate in BASE_CANDIDATES}
+    cv_root, _ = _tree(tmp_path, scores)
+    configs_dir = _configs(tmp_path)
+    run_path = cv_root / "D01" / "D01_64_logs"
+    meta = json.loads((run_path / "run_meta.json").read_text(encoding="utf-8"))
+    meta["candidate_sha256"] = "f" * 64
+    (run_path / "run_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    Path(str(run_path / "run_meta.json.sha256")).unlink()
+    lock_file(run_path / "run_meta.json")
+
+    with pytest.raises(RuntimeError, match="candidate config changed"):
+        round1(cv_root, configs_dir, tmp_path / "selection")
+
+
+def test_load_run_rejects_a_tampered_record_even_after_relocking(tmp_path):
+    cv_root, _ = _tree(tmp_path, {candidate: 0.5 for candidate in BASE_CANDIDATES})
+    run_path = cv_root / "D01" / "D01_64_logs"
+    record_path = run_path / "cv_record.json"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record["S_h"] = 0.999
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+    # Re-locking the untouched run_meta.json cannot legitimise an edited record.
+    Path(str(run_path / "run_meta.json.sha256")).unlink()
+    lock_file(run_path / "run_meta.json")
+
+    with pytest.raises(RuntimeError, match="modified after"):
+        load_run(cv_root, "D01")
+
+
+def test_load_run_rejects_a_record_with_another_identity(tmp_path):
+    cv_root, _ = _tree(tmp_path, {candidate: 0.5 for candidate in BASE_CANDIDATES})
+    record_path = cv_root / "D01" / "D01_64_logs" / "cv_record.json"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record["model_name"] = "D02"
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="names model"):
+        load_run(cv_root, "D01")
+
+
+def test_load_run_rejects_a_missing_record(tmp_path):
+    cv_root, _ = _tree(tmp_path, {candidate: 0.5 for candidate in BASE_CANDIDATES})
+    (cv_root / "D01" / "D01_64_logs" / "cv_record.json").unlink()
+
+    with pytest.raises(FileNotFoundError, match="no cv record"):
+        load_run(cv_root, "D01")
+
+
+def test_round1_rejects_mixed_fold_manifests(tmp_path):
+    scores = {candidate: 0.5 for candidate in BASE_CANDIDATES}
+    cv_root, recipes = _tree(tmp_path, scores)
+    other_manifest = tmp_path / "other_folds.csv"
+    other_manifest.write_text(
+        "image_id,label,fold\nimg-01,1,1\nimg-02,0,0\n", encoding="utf-8"
+    )
+    other = cv_root / "D02" / "D02_64_logs"
+    for name in ("run_meta.json", "run_meta.json.sha256", "cv_record.json"):
+        (other / name).unlink()
+    _write_fake_run(cv_root, "D02", 0.5, 5000, recipes["D02"], other_manifest)
+
+    with pytest.raises(RuntimeError, match="different fold manifests"):
+        round1(cv_root, _configs(tmp_path), tmp_path / "selection")
+
+
+def test_final_refuses_an_unlocked_round1_record(tmp_path):
+    cv_root, _ = _tree(tmp_path, {candidate: 0.3 for candidate in BASE_CANDIDATES})
+    selection = tmp_path / "selection"
+    selection.mkdir()
+    (selection / "round1.json").write_text(
+        json.dumps({"opened": [], "generated_configs": {}}), encoding="utf-8"
+    )
+
+    with pytest.raises(LockError, match="not locked"):
+        final(cv_root, _configs(tmp_path), None, selection)
+
+
+def test_final_rejects_an_unregistered_opened_candidate(tmp_path):
+    cv_root, _ = _tree(tmp_path, {candidate: 0.3 for candidate in BASE_CANDIDATES})
+    selection = tmp_path / "selection"
+    write_once_json(
+        selection / "round1.json",
+        {"opened": ["D99"], "generated_configs": {}},
+    )
+
+    with pytest.raises(RuntimeError, match="preregistered"):
+        final(cv_root, _configs(tmp_path), None, selection)
+
+
+def test_load_run_reports_a_missing_manifest_as_a_manifest_error(tmp_path):
+    cv_root, _ = _tree(tmp_path, {candidate: 0.3 for candidate in BASE_CANDIDATES})
+    (tmp_path / "fold_manifest.csv").unlink()
+
+    with pytest.raises(RuntimeError, match="fold manifest.*missing"):
+        load_run(cv_root, "D01")
+
+
+def test_final_does_not_call_a_missing_opened_manifest_a_missing_record(tmp_path):
+    scores = {candidate: 0.3 for candidate in BASE_CANDIDATES}
+    cv_root, recipes = _tree(tmp_path, scores)
+    d11_recipe = copy.deepcopy(recipes["D01"])
+    d11_recipe["candidate_id"] = "D11"
+    d11_recipe["order_rank"] = 11
+    d11_manifest = tmp_path / "d11_folds.csv"
+    d11_manifest.write_text(
+        "image_id,label,fold\nimg-01,1,0\nimg-02,0,1\n", encoding="utf-8"
+    )
+    _write_fake_run(cv_root, "D11", 0.3, 5000, d11_recipe, d11_manifest)
+    d11_manifest.unlink()
+    selection = tmp_path / "selection"
+    write_once_json(
+        selection / "round1.json",
+        {
+            "opened": ["D11"],
+            "generated_configs": {"D11": str(tmp_path / "D11.yaml")},
+            "fold_manifest_sha256": sha256_file(tmp_path / "fold_manifest.csv"),
+        },
+    )
+
+    with pytest.raises(RuntimeError, match="fold manifest.*missing") as error:
+        final(cv_root, _configs(tmp_path), None, selection)
+    assert "no CV record" not in str(error.value)
+
+
+def test_final_refuses_a_cv_record_changed_after_round1(tmp_path):
+    scores = {candidate: 0.3 for candidate in BASE_CANDIDATES}
+    scores["D01"] = 0.91
+    cv_root, _ = _tree(tmp_path, scores)
+    configs_dir = _configs(tmp_path)
+    seeds_path = configs_dir / "fd_seeds.yaml"
+    seeds_path.write_text(
+        yaml.safe_dump({"status": "approved", "seeds": [11]}), encoding="utf-8"
+    )
+    lock_file(seeds_path)
+    round1(cv_root, configs_dir, tmp_path / "selection")
+
+    # Edit the record *and* refit its run metadata, so only the round-1 hash can tell
+    # that the record changed between round 1 and final.
+    run_path = cv_root / "D01" / "D01_64_logs"
+    record_path = run_path / "cv_record.json"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record["S_h"] = 0.99
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+    meta = json.loads((run_path / "run_meta.json").read_text(encoding="utf-8"))
+    meta["cv_record_sha256"] = sha256_file(record_path)
+    (run_path / "run_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    (run_path / "run_meta.json.sha256").unlink()
+    lock_file(run_path / "run_meta.json")
+
+    with pytest.raises(RuntimeError, match="modified after round 1"):
+        final(cv_root, configs_dir, seeds_path, tmp_path / "selection")
+    assert not (tmp_path / "selection" / "fd_plan.json").exists()
+
+
+def test_final_refuses_a_round1_record_without_candidate_hashes(tmp_path):
+    cv_root, _ = _tree(tmp_path, {candidate: 0.3 for candidate in BASE_CANDIDATES})
+    selection = tmp_path / "selection"
+    write_once_json(
+        selection / "round1.json",
+        {
+            "opened": [],
+            "generated_configs": {},
+            "fold_manifest_sha256": sha256_file(tmp_path / "fold_manifest.csv"),
+        },
+    )
+
+    with pytest.raises(RuntimeError, match="cv record hashes"):
+        final(cv_root, _configs(tmp_path), None, selection)
+    assert not (selection / "fd_plan.json").exists()

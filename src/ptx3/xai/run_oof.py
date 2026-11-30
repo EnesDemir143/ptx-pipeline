@@ -17,10 +17,12 @@ The pilot measures, per image and per method:
 - the random-pair SSIM reference the sanity check is read against, and the GT area
   tertile bounds ``xai.yaml`` needs after the pilot.
 
-``G0_blur`` is the G0 raw map blurred in the G0 grid with every configured
-``blur_sigmas_px`` and then moved to the GT grid with the configured geometry rule.
+The pilot summary also freezes a canonical ``settings`` block (road seed and
+percentiles, deletion steps/baseline, identity rtol, sanity and bootstrap settings, the
+fusion layer list and the winner CV-record digest) so ``ptx3 xai lock`` can refuse a
+lock whose ``xai.yaml`` no longer matches the run the pilot actually made.
 Maps are written one image at a time (``maps/<image_id>.npz``, keys ``gt|<method>`` and
-``raw|<method>``): accumulating ~2,100 images x ~10 methods x two grids in memory is not
+``raw|<method>``): accumulating ~2,100 images x ~8 methods x two grids in memory is not
 feasible, so nothing here grows with the number of images except the CSV rows.
 The pilot selects nothing: ``selected``/``margins``/``area_tertiles`` in ``xai.yaml``
 are filled by a human from these outputs and frozen with ``ptx3 xai lock``.
@@ -39,6 +41,7 @@ import torch
 
 from sharpness_matters.config.load_config import cfg as stage2_cfg
 from sharpness_matters.ptx.corrected.cv_record import load_cv_record
+from sharpness_matters.ptx.corrected.frozen import sha256_file
 from sharpness_matters.ptx.corrected.make_fold_manifest import load_fold_manifest
 from sharpness_matters.ptx.utils.saliency_eval import resize_to_gt_grid
 
@@ -49,13 +52,13 @@ from ptx3.transforms import build_eval_transform
 from ptx3.xai.cams import (
     divergence,
     g0,
-    g0_blur,
     hirescam,
     hirescam_identity,
     layercam,
     layercam_fusion,
 )
 from ptx3.xai.faithfulness import deletion_insertion, road_scores
+from ptx3.xai.geometry import RULES as GEOMETRY_RULES
 from ptx3.xai.geometry import layer_stride_offset, to_gt_grid, to_input_grid
 from ptx3.xai.localization import ROW_COLUMNS, score_image
 from ptx3.xai.sanity import random_pair_ssim
@@ -135,11 +138,6 @@ def map_on_input_grid(
     )
 
 
-def blur_method_name(sigma_px: float) -> str:
-    """Stable method label of one G0 blur width (``g0_blur_4``)."""
-    return "g0_blur_%g" % float(sigma_px)
-
-
 def faithfulness_values(
     net: Any,
     x: torch.Tensor,
@@ -147,9 +145,18 @@ def faithfulness_values(
     percentiles: Sequence[float],
     steps: int,
     baseline: str,
+    road_seed: int,
+    image_id: str,
 ) -> Dict[str, float]:
     """ROAD MoRF/LeRF and deletion/insertion AUC of one method for one image."""
-    road = road_scores(net, x, np.asarray(input_map, dtype=np.float32)[None], percentiles)
+    road = road_scores(
+        net,
+        x,
+        np.asarray(input_map, dtype=np.float32)[None],
+        percentiles,
+        road_seed,
+        [str(image_id)],
+    )
     curves = deletion_insertion(
         net, x, np.asarray(input_map, dtype=np.float32)[None], int(steps), str(baseline)
     )
@@ -243,6 +250,8 @@ def _load_winner(winner_cv_root: Any, winner: Optional[str], device: str):
     return {
         "winner": winner_id,
         "record": record,
+        "cv_record_sha256": sha256_file(matches[0]),
+        "record_path": matches[0],
         "run_meta": meta,
         "img_size": img_size,
         "nets": nets,
@@ -427,6 +436,7 @@ def run_oof_xai(
     faithfulness: bool = True,
     device: Optional[str] = None,
     n_pairs: Optional[int] = None,
+    geometry: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run the OOF XAI pilot of the winning candidate and write its artefacts.
 
@@ -445,11 +455,24 @@ def run_oof_xai(
         device: torch device for checkpoint loading and inference; defaults to cuda
             when available, else cpu.
         n_pairs: random-pair SSIM pair count; defaults to the bootstrap ``n``.
+        geometry: geometry rule for this run only (one of ``geometry.RULES``); when
+            omitted the config's ``geometry.head_conv`` is used. An override never
+            rewrites the config file; the rule actually used is written to
+            ``summary.json["geometry"]``.
 
     Returns:
         A summary dict naming every written artefact.
     """
     values = xai_values(xai_cfg)
+    if geometry is not None and geometry not in GEOMETRY_RULES:
+        raise ValueError(
+            f"unknown geometry rule {geometry!r}; expected one of {GEOMETRY_RULES}"
+        )
+    rule = (
+        str(geometry)
+        if geometry is not None
+        else str(values["geometry"]["head_conv"])
+    )
     loaded = _load_winner(winner_cv_root, winner, resolve_device(device))
     resolved_img_size = int(img_size if img_size is not None else loaded["img_size"])
 
@@ -503,10 +526,10 @@ def run_oof_xai(
             f"{localization_path} already exists; the OOF pilot is not silently repeated"
         )
 
-    rule = str(values["geometry"]["head_conv"])
     thresholds = [float(value) for value in values["thresholds"]]
     identity_rtol = float(values["identity_rtol"])
     seed = int(values["bootstrap"]["seed"])
+    road_seed = int(values["road"]["seed"])
     percentiles = [float(value) for value in values["road_percentiles"]]
     steps = int(values["deletion"]["steps"])
     baseline = str(values["deletion"]["baseline"])
@@ -515,7 +538,14 @@ def run_oof_xai(
         parse_l_candidate(entry)
         for entry in values["l_candidates"][resolved_recipe["backbone"]]
     ]
-    sigma_values = [float(value) for value in values["blur_sigmas_px"]]
+    fusion_layers = next(
+        (
+            [str(layer) for layer in layers]
+            for label, layers, is_fusion in l_entries
+            if label == "fusion"
+        ),
+        None,
+    )
     tau = float(loaded["record"]["tau"])
 
     # One pass over the labels only (no pixel decoding for negatives). Each positive's
@@ -555,7 +585,7 @@ def run_oof_xai(
     if not positives:
         raise RuntimeError("the development split has no GT-positive image to explain")
 
-    # B gate (protokol §9.6): fold f's reference map averages the positives of the
+    # B gate (protokol §9.7): fold f's reference map averages the positives of the
     # OTHER folds only, so a scored image never sees its own mask. Computed once here.
     baseline_by_fold: Dict[int, np.ndarray] = {}
     skipped_baseline_folds: List[int] = []
@@ -609,9 +639,6 @@ def run_oof_xai(
                 maps[label] = (layercam_fusion(input_maps), None)
             else:
                 maps[label] = (results[0].vis[0], layers[0])
-        for sigma in sigma_values:
-            blurred = g0_blur(g0_result.raw[0], sigma)
-            maps[blur_method_name(sigma)] = (blurred, "head_conv")
 
         image_maps: Dict[str, np.ndarray] = {}
         for method, (cam, layer) in maps.items():
@@ -639,7 +666,14 @@ def run_oof_xai(
                     cam, net, layer, resolved_img_size, rule
                 )
                 scores = faithfulness_values(
-                    net, x, input_cam, percentiles, steps, baseline
+                    net,
+                    x,
+                    input_cam,
+                    percentiles,
+                    steps,
+                    baseline,
+                    road_seed,
+                    image_id,
                 )
                 entry = {
                     "image_id": image_id,
@@ -754,11 +788,27 @@ def run_oof_xai(
         "n_folds": len(loaded["nets"]),
         "thresholds": thresholds,
         "geometry": rule,
+        "road_seed": road_seed,
         "l_candidates": [label for label, _layers, _fusion in l_entries],
-        "blur_sigmas_px": sigma_values,
         "faithfulness": bool(faithfulness),
         "identity_all_ok": bool(all(row["ok"] for row in identity_rows)),
         "mean_mask_folds_skipped": skipped_baseline_folds,
+        # Canonical copy of every input the lock freezes, so an edited xai.yaml or a
+        # different fd plan is refused before `xai.yaml` can be locked.
+        "settings": {
+            "road_seed": road_seed,
+            "road_percentiles": percentiles,
+            "deletion_steps": steps,
+            "deletion_baseline": baseline,
+            "identity_rtol": identity_rtol,
+            "sanity": {
+                "ssim_grid": ssim_grid,
+                "randomization": [str(value) for value in values["sanity"]["randomization"]],
+            },
+            "bootstrap": {"n": int(values["bootstrap"]["n"]), "seed": seed},
+            "fusion_layers": fusion_layers,
+            "cv_record_sha256": loaded["cv_record_sha256"],
+        },
         "outputs": {
             "localization_csv": str(localization_path),
             "faithfulness_csv": (

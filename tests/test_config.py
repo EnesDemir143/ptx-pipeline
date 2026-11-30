@@ -1,6 +1,8 @@
 """V2: config validation, recipe composition, FD seeds and XAI settings."""
 
 import copy
+import hashlib
+import json
 from pathlib import Path
 
 import pytest
@@ -9,14 +11,18 @@ import yaml
 from ptx3.config import (
     ConfigError,
     Recipe,
+    candidate_lock_path,
+    candidates_lock_payload,
     compose_recipe,
     load_candidate,
     load_common,
     load_fd_seeds,
     load_xai,
     recipe_sha256,
+    verify_candidate_locked,
     xai_lock_ready,
 )
+from ptx3.lock import LockError, write_once_json
 
 CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
 COMMON_PATH = CONFIG_DIR / "common.yaml"
@@ -36,14 +42,12 @@ PROTOCOL_ROWS = {
 
 XAI_PENDING = [
     "selected.l_option",
-    "selected.blur_sigma_px",
     "selected.geometry",
     "selected.cam_threshold",
     "margins.delta_F",
     "margins.eps_F",
     "margins.eps_AUPRC",
     "margins.delta_L",
-    "margins.delta_R",
     "divergence_min_fraction",
     "area_tertiles",
 ]
@@ -128,7 +132,21 @@ def test_candidate_table_matches_protocol():
         assert recipe["ema_enabled"] is a
         assert recipe["mixstyle_enabled"] is m
         assert recipe["loss"] == loss
-        assert recipe["deviations"] == []
+        # Only D10 (and the conditional D13 derived from it) may carry the mandatory
+        # input/batch/precision deviations; the other rows have none.
+        if identifier == "D10":
+            assert all(
+                item["field"]
+                in {
+                    "input.normalization",
+                    "train.batch_size",
+                    "train.precision",
+                    "train.accumulate_grad_batches",
+                }
+                for item in recipe["deviations"]
+            )
+        else:
+            assert recipe["deviations"] == []
         # The flattened recipe carries common.yaml's shared settings.
         for key in (
             "img_size",
@@ -198,12 +216,49 @@ def test_compose_applies_deviation(tmp_path):
 
 def test_deviation_must_target_an_existing_path(tmp_path):
     common = load_common(COMMON_PATH)
-    payload = _candidate_payload("D01")
+    payload = _candidate_payload("D10")
     payload["deviations"] = [
         {"field": "train.nope", "value": 4, "reason": "typo"}
     ]
-    path = _write_yaml(tmp_path / "D01_bad.yaml", payload)
+    path = _write_yaml(tmp_path / "D10_bad.yaml", payload)
     with pytest.raises(ConfigError, match="train.nope"):
+        compose_recipe(common, load_candidate(path))
+
+
+def test_deviation_paths_are_limited_to_the_d10_d13_mandatory_set(tmp_path):
+    common = load_common(COMMON_PATH)
+
+    # D10 may record only the checkpoint-mandated input/batch/precision deviations.
+    for field in (
+        "input.normalization",
+        "train.batch_size",
+        "train.precision",
+        "train.accumulate_grad_batches",
+    ):
+        payload = _candidate_payload("D10")
+        value = {
+            "train.batch_size": 4,
+            "input.normalization": "imagenet_gray",
+        }.get(field, "32")
+        payload["deviations"] = [{"field": field, "value": value, "reason": "B3"}]
+        path = _write_yaml(tmp_path / "D10_ok.yaml", payload)
+        compose_recipe(common, load_candidate(path))
+
+    # C settings (optimizer/schedule/patience/EMA/loss) and identity are not knobs.
+    for field in ("cv.patience", "optim.lr", "ema.decay", "loss", "order_rank", "candidate_id"):
+        payload = _candidate_payload("D10")
+        payload["deviations"] = [{"field": field, "value": 1, "reason": "no"}]
+        path = _write_yaml(tmp_path / "D10_bad.yaml", payload)
+        with pytest.raises(ConfigError, match="not an allowed deviation"):
+            compose_recipe(common, load_candidate(path))
+
+    # Only D10 and the conditional D13 may carry deviations.
+    payload = _candidate_payload("D01")
+    payload["deviations"] = [
+        {"field": "train.batch_size", "value": 4, "reason": "not allowed for D01"}
+    ]
+    path = _write_yaml(tmp_path / "D01_bad.yaml", payload)
+    with pytest.raises(ConfigError, match="may not deviate"):
         compose_recipe(common, load_candidate(path))
 
 
@@ -235,21 +290,18 @@ def test_candidate_unknown_and_bad_values_raise(tmp_path):
         load_candidate(path)
 
 
-def test_fd_seeds_loads_draft_triple():
+def test_fd_seeds_loads_draft_single_seed():
     seeds = load_fd_seeds(CONFIG_DIR / "fd_seeds.yaml")
     assert seeds.status == "draft"
-    assert seeds.seeds == (11, 22, 33)
-    assert seeds.to_dict() == {"status": "draft", "seeds": [11, 22, 33]}
+    assert seeds.seeds == (11,)
+    assert seeds.to_dict() == {"status": "draft", "seeds": [11]}
 
 
-def test_fd_seeds_rejects_duplicates_and_bad_status(tmp_path):
-    path = _write_yaml(tmp_path / "seeds.yaml", {"status": "draft", "seeds": [1, 1]})
-    with pytest.raises(ConfigError, match="duplicated"):
-        load_fd_seeds(path)
-
-    path = _write_yaml(tmp_path / "seeds.yaml", {"status": "approved", "seeds": []})
-    with pytest.raises(ConfigError, match="seeds"):
-        load_fd_seeds(path)
+def test_fd_seeds_rejects_more_than_one_seed_and_bad_status(tmp_path):
+    for seeds in ([1, 1], [], [11, 22, 33]):
+        path = _write_yaml(tmp_path / "seeds.yaml", {"status": "draft", "seeds": seeds})
+        with pytest.raises(ConfigError, match="one FD seed"):
+            load_fd_seeds(path)
 
     path = _write_yaml(tmp_path / "seeds.yaml", {"status": "frozen", "seeds": [1]})
     with pytest.raises(ConfigError, match="status"):
@@ -259,6 +311,166 @@ def test_fd_seeds_rejects_duplicates_and_bad_status(tmp_path):
     with pytest.raises(ConfigError, match="seeds"):
         load_fd_seeds(path)
 
+    path = _write_yaml(tmp_path / "seeds.yaml", {"status": "draft", "seeds": [11.5]})
+    with pytest.raises(ConfigError, match="seeds\\[0\\]"):
+        load_fd_seeds(path)
+
+
+def _copy_candidates(tmp_path: Path) -> Path:
+    directory = tmp_path / "configs" / "candidates"
+    directory.mkdir(parents=True)
+    for source in sorted((CONFIG_DIR / "candidates").glob("*.yaml")):
+        (directory / source.name).write_bytes(source.read_bytes())
+    return directory
+
+
+def test_candidate_lock_covers_exactly_the_ten_preregistered_rows(tmp_path):
+    directory = _copy_candidates(tmp_path)
+    payload = candidates_lock_payload(directory)
+    assert set(payload["candidates"]) == set(PROTOCOL_ROWS)
+    for identifier, entry in payload["candidates"].items():
+        assert entry["file"] == f"{identifier}.yaml"
+        assert len(entry["sha256"]) == 64
+
+    # An extra base file is not silently ignored.
+    (directory / "D11.yaml").write_text(
+        (directory / "D01.yaml").read_text().replace("D01", "D11"),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="unexpected"):
+        candidates_lock_payload(directory)
+
+
+def _generated_candidate(directory: Path, candidate_id: str) -> Path:
+    """A conditional config shaped like `select round1`'s output (D01 with a new id)."""
+    path = directory / "generated" / f"{candidate_id}.yaml"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(
+        (directory / "D01.yaml")
+        .read_text(encoding="utf-8")
+        .replace("id: D01", f"id: {candidate_id}")
+        .replace("order_rank: 1", f"order_rank: {int(candidate_id[1:])}"),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _write_round1(tmp_path: Path, opened, generated) -> Path:
+    """A write-once `round1.json` exactly as `select round1` writes and locks it."""
+    path = tmp_path / "selection" / "round1.json"
+    write_once_json(
+        path, {"opened": list(opened), "generated_configs": dict(generated)}
+    )
+    return path
+
+
+def _digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_verify_candidate_locked_accepts_locked_bytes_and_refuses_edits(tmp_path):
+    directory = _copy_candidates(tmp_path)
+    lock_path = candidate_lock_path(directory.parent)
+    payload = candidates_lock_payload(directory)
+    write_once_json(lock_path, payload)
+
+    d01 = directory / "D01.yaml"
+    assert verify_candidate_locked(d01, lock_path) == payload["candidates"]["D01"]["sha256"]
+
+    d01.write_text(d01.read_text(encoding="utf-8") + "# edited\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="changed after it was locked"):
+        verify_candidate_locked(d01, lock_path)
+
+    # A conditional config is generated after round 1; the locked round-1 record is
+    # the authority that opened it.
+    generated = _generated_candidate(directory, "D11")
+    round1_path = _write_round1(tmp_path, ["D11"], {"D11": str(generated)})
+    assert verify_candidate_locked(generated, lock_path, round1_path) == _digest(generated)
+
+    # A D11 outside `generated/` is not the round-1 output and must not skip the lock.
+    stray_conditional = tmp_path / "candidates" / "D11.yaml"
+    stray_conditional.parent.mkdir()
+    stray_conditional.write_text(generated.read_text(encoding="utf-8"), encoding="utf-8")
+    with pytest.raises(ConfigError, match="only valid from"):
+        verify_candidate_locked(stray_conditional, lock_path, round1_path)
+
+    # An unregistered id cannot be cross-validated.
+    stray = directory / "D14.yaml"
+    stray.write_text(
+        (directory / "D01.yaml").read_text(encoding="utf-8").replace("D01", "D14"),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="not in the locked candidate table"):
+        verify_candidate_locked(stray, lock_path)
+
+    with pytest.raises(ConfigError, match="not locked"):
+        verify_candidate_locked(d01, tmp_path / "missing.lock.json")
+
+
+def _locked_generated(tmp_path: Path, candidate_id: str = "D12"):
+    directory = _copy_candidates(tmp_path)
+    lock_path = candidate_lock_path(directory.parent)
+    write_once_json(lock_path, candidates_lock_payload(directory))
+    return _generated_candidate(directory, candidate_id), lock_path
+
+
+def test_verify_candidate_locked_requires_a_round1_path_for_a_conditional(tmp_path):
+    generated, lock_path = _locked_generated(tmp_path)
+
+    with pytest.raises(ConfigError, match="pass that locked round1.json"):
+        verify_candidate_locked(generated, lock_path)
+
+
+def test_verify_candidate_locked_refuses_a_conditional_without_round1(tmp_path):
+    generated, lock_path = _locked_generated(tmp_path)
+    round1_path = tmp_path / "selection" / "round1.json"
+
+    with pytest.raises(ConfigError, match="opened only by `ptx3 select round1`"):
+        verify_candidate_locked(generated, lock_path, round1_path)
+    assert not round1_path.exists()
+
+
+def test_verify_candidate_locked_refuses_an_unlocked_round1(tmp_path):
+    generated, lock_path = _locked_generated(tmp_path)
+    round1_path = tmp_path / "selection" / "round1.json"
+    round1_path.parent.mkdir()
+    round1_path.write_text(
+        json.dumps({"opened": ["D12"], "generated_configs": {"D12": str(generated)}}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(LockError, match="not locked"):
+        verify_candidate_locked(generated, lock_path, round1_path)
+
+
+def test_verify_candidate_locked_refuses_a_conditional_round1_did_not_open(tmp_path):
+    generated, lock_path = _locked_generated(tmp_path)
+    round1_path = _write_round1(tmp_path, ["D13"], {"D13": str(generated)})
+
+    with pytest.raises(ConfigError, match="does not open this candidate"):
+        verify_candidate_locked(generated, lock_path, round1_path)
+
+
+def test_verify_candidate_locked_refuses_a_round1_without_the_generated_config(tmp_path):
+    generated, lock_path = _locked_generated(tmp_path)
+    round1_path = _write_round1(tmp_path, ["D12"], {})
+
+    with pytest.raises(ConfigError, match="without recording its generated config"):
+        verify_candidate_locked(generated, lock_path, round1_path)
+
+
+def test_verify_candidate_locked_refuses_a_conditional_hash_mismatch(tmp_path):
+    generated, lock_path = _locked_generated(tmp_path)
+    recorded = tmp_path / "round1" / "D12.yaml"
+    recorded.parent.mkdir()
+    recorded.write_text(
+        generated.read_text(encoding="utf-8") + "# hand-written\n", encoding="utf-8"
+    )
+    round1_path = _write_round1(tmp_path, ["D12"], {"D12": str(recorded)})
+
+    with pytest.raises(ConfigError, match="differs from the D12 config round 1 wrote"):
+        verify_candidate_locked(generated, lock_path, round1_path)
+
 
 def test_xai_draft_leaves_post_oof_fields_null():
     xai = load_xai(CONFIG_DIR / "xai.yaml")
@@ -267,7 +479,8 @@ def test_xai_draft_leaves_post_oof_fields_null():
     for key in ("selected", "margins", "divergence_min_fraction", "area_tertiles"):
         assert values[key] is None
     assert values["thresholds"] == [0.25, 0.5, 0.75]
-    assert values["blur_sigmas_px"] == [1, 2, 4, 8]
+    assert "blur_sigmas_px" not in values
+    assert values["road"]["seed"] == 7
     assert xai_lock_ready(xai) == XAI_PENDING
 
 
@@ -275,7 +488,6 @@ def test_xai_lock_ready_clears_when_filled():
     values = load_xai(CONFIG_DIR / "xai.yaml").to_dict()
     values["selected"] = {
         "l_option": "features.norm5",
-        "blur_sigma_px": 2,
         "geometry": "full_extent",
         "cam_threshold": 0.5,
     }
@@ -284,7 +496,6 @@ def test_xai_lock_ready_clears_when_filled():
         "eps_F": 0.01,
         "eps_AUPRC": 0.01,
         "delta_L": 0.01,
-        "delta_R": 0.01,
     }
     values["divergence_min_fraction"] = 0.2
     values["area_tertiles"] = [0.1, 0.3]
@@ -294,16 +505,16 @@ def test_xai_lock_ready_clears_when_filled():
     remaining = xai_lock_ready(values)
     assert "margins.delta_F" not in remaining
     assert "margins.eps_F" in remaining
-    assert len(remaining) == 4
+    assert len(remaining) == 3
 
 
 def test_xai_requires_pre_pilot_keys(tmp_path):
     payload = yaml.safe_load(
         (CONFIG_DIR / "xai.yaml").read_text(encoding="utf-8")
     )
-    del payload["blur_sigmas_px"]
+    del payload["thresholds"]
     path = _write_yaml(tmp_path / "xai.yaml", payload)
-    with pytest.raises(ConfigError, match="blur_sigmas_px"):
+    with pytest.raises(ConfigError, match="thresholds"):
         load_xai(path)
 
     payload = yaml.safe_load(
@@ -321,6 +532,130 @@ def test_xai_requires_pre_pilot_keys(tmp_path):
     path = _write_yaml(tmp_path / "xai.yaml", payload)
     with pytest.raises(ConfigError, match="status"):
         load_xai(path)
+
+
+def test_xai_rejects_the_removed_blur_keys(tmp_path):
+    """Kapı-R was removed: the blur settings are unknown keys, not optional ones."""
+    source = yaml.safe_load((CONFIG_DIR / "xai.yaml").read_text(encoding="utf-8"))
+
+    payload = copy.deepcopy(source)
+    payload["blur_sigmas_px"] = [1, 2, 4, 8]
+    with pytest.raises(ConfigError, match="unknown key.*blur_sigmas_px"):
+        load_xai(_write_yaml(tmp_path / "blur.yaml", payload))
+
+    approved = copy.deepcopy(source)
+    approved["status"] = "approved"
+    approved["selected"] = {
+        "l_option": "head_conv",
+        "blur_sigma_px": 2.0,
+        "geometry": "full_extent",
+        "cam_threshold": 0.5,
+    }
+    approved["margins"] = {
+        "delta_F": 0.01,
+        "eps_F": 0.01,
+        "eps_AUPRC": 0.01,
+        "delta_L": 0.01,
+        "delta_R": 0.01,
+    }
+    approved["divergence_min_fraction"] = 0.5
+    approved["area_tertiles"] = [0.02, 0.06]
+    with pytest.raises(ConfigError, match="unknown key.*selected.blur_sigma_px"):
+        load_xai(_write_yaml(tmp_path / "selected.yaml", approved))
+
+    approved["selected"] = {
+        "l_option": "head_conv",
+        "geometry": "full_extent",
+        "cam_threshold": 0.5,
+    }
+    with pytest.raises(ConfigError, match="unknown key.*margins.delta_R"):
+        load_xai(_write_yaml(tmp_path / "margins.yaml", approved))
+
+    # A filled block must carry its whole key set; a partial one is not a lockable
+    # selection (xai_lock_ready never sees the missing key as a pending path).
+    approved["margins"] = {"delta_F": 0.01, "eps_F": 0.01, "eps_AUPRC": 0.01}
+    with pytest.raises(ConfigError, match="margins.delta_L"):
+        load_xai(_write_yaml(tmp_path / "partial.yaml", approved))
+
+
+def test_xai_explicit_nulls_are_reported_as_pending(tmp_path):
+    """A half-filled block loads; the null leaf is the pending field, not a typo."""
+    payload = yaml.safe_load((CONFIG_DIR / "xai.yaml").read_text(encoding="utf-8"))
+    payload["status"] = "approved"
+    payload["selected"] = {
+        "l_option": "head_conv",
+        "geometry": "full_extent",
+        "cam_threshold": None,
+    }
+    payload["margins"] = {
+        "delta_F": 0.01,
+        "eps_F": 0.01,
+        "eps_AUPRC": 0.01,
+        "delta_L": 0.01,
+    }
+    payload["divergence_min_fraction"] = 0.5
+    payload["area_tertiles"] = [0.02, 0.06]
+    path = _write_yaml(tmp_path / "xai.yaml", payload)
+    assert xai_lock_ready(load_xai(path)) == ["selected.cam_threshold"]
+
+
+def test_xai_road_seed_is_a_required_non_negative_integer(tmp_path):
+    source = yaml.safe_load((CONFIG_DIR / "xai.yaml").read_text(encoding="utf-8"))
+
+    payload = copy.deepcopy(source)
+    payload["road"]["seed"] = None
+    path = _write_yaml(tmp_path / "xai.yaml", payload)
+    with pytest.raises(ConfigError, match="road.seed"):
+        load_xai(path)
+
+    payload = copy.deepcopy(source)
+    del payload["road"]
+    path = _write_yaml(tmp_path / "xai.yaml", payload)
+    with pytest.raises(ConfigError, match="road"):
+        load_xai(path)
+
+    for bad in ("7", 7.5, True):
+        payload = copy.deepcopy(source)
+        payload["road"]["seed"] = bad
+        path = _write_yaml(tmp_path / "xai.yaml", payload)
+        with pytest.raises(ConfigError, match="road.seed"):
+            load_xai(path)
+
+    payload = copy.deepcopy(source)
+    payload["road"]["seed"] = -1
+    path = _write_yaml(tmp_path / "xai.yaml", payload)
+    with pytest.raises(ConfigError, match="road.seed"):
+        load_xai(path)
+
+    # the base seed is pre-pilot input, not a post-pilot field: it never blocks a lock
+    payload = copy.deepcopy(source)
+    payload["road"]["seed"] = 0
+    path = _write_yaml(tmp_path / "xai.yaml", payload)
+    assert "road.seed" not in xai_lock_ready(load_xai(path))
+
+
+def test_xai_bootstrap_is_a_positive_integer_and_non_negative_seed(tmp_path):
+    source = yaml.safe_load((CONFIG_DIR / "xai.yaml").read_text(encoding="utf-8"))
+
+    for bad in (0, -1, "30", 30.0, True):
+        payload = copy.deepcopy(source)
+        payload["bootstrap"]["n"] = bad
+        path = _write_yaml(tmp_path / "xai.yaml", payload)
+        with pytest.raises(ConfigError, match="bootstrap.n"):
+            load_xai(path)
+
+    for bad in (-1, "42", 42.0, True):
+        payload = copy.deepcopy(source)
+        payload["bootstrap"]["seed"] = bad
+        path = _write_yaml(tmp_path / "xai.yaml", payload)
+        with pytest.raises(ConfigError, match="bootstrap.seed"):
+            load_xai(path)
+
+    payload = copy.deepcopy(source)
+    payload["bootstrap"]["n"] = 1
+    payload["bootstrap"]["seed"] = 0
+    path = _write_yaml(tmp_path / "xai.yaml", payload)
+    assert load_xai(path).to_dict()["bootstrap"] == {"n": 1, "seed": 0}
 
 
 def test_common_yaml_is_not_mutated_by_loading():

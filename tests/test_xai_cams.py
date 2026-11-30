@@ -1,4 +1,4 @@
-"""§6 cams: raw/vis maps, the HiResCAM identity, fusion, blur, divergence, library parity."""
+"""§6 cams: raw/vis maps, the HiResCAM identity, fusion, divergence, library parity."""
 
 import numpy as np
 import pytest
@@ -10,7 +10,6 @@ from ptx3.xai.cams import (
     CamResult,
     divergence,
     g0,
-    g0_blur,
     hirescam,
     hirescam_identity,
     layercam,
@@ -105,20 +104,6 @@ def test_layercam_fusion_is_tanh_of_the_per_image_max():
         layercam_fusion([])
     with pytest.raises(ValueError):
         layercam_fusion([zeros, np.zeros((2, 4, 4), dtype=np.float32)])
-
-
-def test_g0_blur_spreads_a_delta_and_keeps_a_constant(net):
-    delta = np.zeros((1, 9, 9), dtype=np.float32)
-    delta[0, 4, 4] = 1.0
-    blurred = g0_blur(delta, 2.0)
-    assert 0.0 < float(blurred[0, 4, 4]) < 1.0
-    assert float(blurred.sum()) == pytest.approx(1.0, rel=1.0e-5)
-    assert blurred[0, 0, 0] > 0.0
-    constant = np.full((1, 8, 8), 0.3, dtype=np.float32)
-    np.testing.assert_allclose(g0_blur(constant, 1.0), constant, atol=1.0e-6)
-    np.testing.assert_array_equal(g0_blur(constant, 0.0), constant)
-    with pytest.raises(ValueError):
-        g0_blur(constant, -1.0)
 
 
 def test_divergence_pearson_per_image(net, batch):

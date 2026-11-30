@@ -19,7 +19,7 @@ from typing import Any, Dict, Optional, Tuple
 
 
 def pipeline_root() -> Path:
-    """Absolute path of `source-code/ptx-pipeline` (the package's project root)."""
+    """Absolute path of `kod/bizim_kod/ptx-pipeline` (the package's project root)."""
     return Path(__file__).resolve().parents[2]
 
 

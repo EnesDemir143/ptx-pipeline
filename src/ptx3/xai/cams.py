@@ -28,7 +28,6 @@ from torch import nn
 
 from pytorch_grad_cam import GradCAM, HiResCAM, LayerCAM
 from pytorch_grad_cam.utils.model_targets import ClassifierOutputTarget
-from scipy.ndimage import gaussian_filter
 
 from sharpness_matters.ptx.corrected.preprocess import minmax_per_image
 
@@ -198,19 +197,6 @@ def layercam_fusion(maps_at_input_grid: Sequence[np.ndarray]) -> np.ndarray:
     safe = np.where(peak > 0.0, peak, 1.0)
     scaled = np.where(peak > 0.0, np.tanh(2.0 * stack / safe), 0.0)
     return scaled.max(axis=0).astype(np.float32)
-
-
-def g0_blur(map_array: np.ndarray, sigma_px: float) -> np.ndarray:
-    """Gaussian blur of a G0 map at the grid of the selected L reference (§9.6)."""
-    array = np.asarray(map_array, dtype=np.float32)
-    sigma = float(sigma_px)
-    if sigma < 0.0:
-        raise ValueError(f"sigma_px must be non-negative, got {sigma}")
-    if array.ndim == 2:
-        return gaussian_filter(array, sigma=sigma).astype(np.float32)
-    if array.ndim == 3:
-        return gaussian_filter(array, sigma=(0.0, sigma, sigma)).astype(np.float32)
-    raise ValueError(f"map must be 2-D or (B, h, w), got shape {array.shape}")
 
 
 def divergence(g0_raw: np.ndarray, h_raw: np.ndarray) -> np.ndarray:

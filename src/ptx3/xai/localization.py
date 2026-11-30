@@ -1,4 +1,4 @@
-"""Localization scoring on the reference GT grid (protocol §9.5, §7.4).
+"""Localization scoring on the reference GT grid (protocol §9.4, §9.6).
 
 The row schema is stage 2's ``SCORE_COLUMNS`` plus the columns this pipeline adds
 (``method``, ``seed``, ``area_fraction`` and the K4 bridge ``k4_included``), so an E3/E4
@@ -8,7 +8,7 @@ threshold-free and repeated on every threshold row, exactly as stage 2 writes th
 
 K1 is the main cohort: every GT-positive image is scored from its positive-class CAM,
 independent of the decision. A GT-positive image with an empty reference mask cannot be
-scored and raises (it is neither scored nor dropped, §7.4).
+scored and raises (it is neither scored nor dropped).
 """
 
 from typing import Any, Dict, List, Sequence

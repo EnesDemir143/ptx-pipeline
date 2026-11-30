@@ -1,4 +1,4 @@
-"""Constant baseline maps for the B gate (protocol §9.6).
+"""Constant baseline maps for the B gate (protocol §9.7).
 
 The B gate asks whether a method beats an image-independent map. The reference is the
 mean of the SIIM development-set positive masks on the 1024x1024 annotation grid; because

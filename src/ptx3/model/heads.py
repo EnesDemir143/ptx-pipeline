@@ -1,4 +1,4 @@
-"""Backbones and heads for the stage-3 candidates (protocol §7.2, §9.1).
+"""Backbones and heads for the stage-3 candidates (protocol §8.4.5, §9.3).
 
 The Draelos head is a stride-1, valid-padding convolution followed directly by a
 linear layer: no activation and no pooling between the two (the G0/HiResCAM
@@ -112,8 +112,12 @@ def build_net(
         timm_name: resolved timm model name from ``common.backbones``.
         head_cfg: ``{"type", "conv_channels", "conv_kernel"}``.
         img_size: input resolution; ``feat_hw`` follows from it.
-        pretrained: when true the resolved tag is recorded on the network;
-            tests always pass false (no download).
+        pretrained: when true the resolved tag is recorded on the network.
+            Under pytest, a session-scoped autouse fixture in ``tests/conftest.py``
+            replaces ``timm.create_model`` before any test fixture builds a model,
+            so the flag never triggers a download: even callers that pass true
+            (``tests/test_runners.py`` builds its module-scoped CV classifier that
+            way) get the fixed, offline stand-in body.
     """
     backbone = timm.create_model(
         timm_name,

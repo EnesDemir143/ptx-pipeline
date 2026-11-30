@@ -3,13 +3,25 @@
 # bunlar dolmadan ve status: approved olmadan kilitlemez (marjlar §9.7).
 status: draft
 thresholds: [0.25, 0.5, 0.75]      # = stage2 cfg.ptx.corrected.saliency_thresholds
-blur_sigmas_px: [1, 2, 4, 8]       # protokol §9.6
 geometry:
-  head_conv: full_extent           # full_extent | center_aligned
+  # Varsayılan, ağ aritmetiğinden türeyen `center_aligned` kuralıdır (head_conv
+  # 2x2 stride-1 pad-0; merkez ~ (i+1)*32 px). `full_extent` yalnız
+  # `ptx3 xai oof --geometry full_extent` ile yapılan duyarlılık karşılaştırması
+  # içindir; `--geometry` yalnız o koşu için bu değeri geçersiz kılar, dosyayı
+  # değiştirmez. Pilot kullandığı kuralı TÜM haritalara (L ve füzyon dahil)
+  # uygular ve değeri summary.json'a `geometry` olarak yazar; `ptx3 xai lock
+  # --oof-dir <pilot>` `selected.geometry`nin pilot dizininin kuralıyla eşit
+  # olmasını zorlar.
+  head_conv: center_aligned        # center_aligned | full_extent
 l_candidates:
   densenet121: [head_conv, features.norm5, features.denseblock4, features.transition3.norm, fusion: [features.transition3.norm, features.denseblock4, head_conv]]
   efficientnet_b3: [head_conv, bn2, blocks.6, blocks.5, fusion: [blocks.5, blocks.6, head_conv]]
 road_percentiles: [10, 20, 30, 40, 50, 60, 70, 80, 90]
+road:
+  # TASLAK değer; ROAD imputasyon gürültüsünün taban seed'i, FD seed'i ile ilgisiz.
+  # Ekip onayı gerekir. Tohum = sha256(road.seed | image_id | percentile); yöntemler
+  # arasında aynıdır ve summary.json'a `road_seed` olarak yazılır.
+  seed: 7
 deletion:
   steps: 20
   baseline: zero                   # zero | mean
@@ -21,7 +33,9 @@ bootstrap:
   n: 2000
   seed: 42
 # --- OOF pilotundan sonra doldurulacak alanlar (şimdilik null) ---
-selected: null                     # {l_option, blur_sigma_px, geometry, cam_threshold}
-margins: null                      # {delta_F, eps_F, eps_AUPRC, delta_L, delta_R}
+# `selected` ve `margins` doluysa yalnız aşağıdaki iç anahtarları taşıyabilir;
+# başka her anahtar şemada bilinmeyen anahtar olarak reddedilir.
+selected: null                     # {l_option, geometry, cam_threshold}
+margins: null                      # {delta_F, eps_F, eps_AUPRC, delta_L}
 divergence_min_fraction: null
 area_tertiles: null
