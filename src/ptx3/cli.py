@@ -434,6 +434,26 @@ def _fd_context(checkpoint: Path) -> Dict[str, Any]:
     help="FD prediction run id; formatted with {winner} and {seed}.",
 )
 @click.option("--batch-size", default=32, type=int, show_default=True)
+@click.option(
+    "--boot-n",
+    default=2000,
+    type=click.IntRange(min=1),
+    show_default=True,
+    help="Bootstrap resamples for the AUROC/AUPRC/Brier and rate intervals.",
+)
+@click.option(
+    "--boot-seed",
+    default=42,
+    type=click.IntRange(min=0, max=2**32 - 1),
+    show_default=True,
+    help="Seed of that bootstrap (same policy for every interval).",
+)
+@click.option(
+    "--audit-dir",
+    default=None,
+    type=click.Path(file_okay=False),
+    help="Frozen cohort-audit directory; defaults to reports/cohort_audit.",
+)
 @_translate_errors
 def predict_command(
     checkpoint: str,
@@ -445,6 +465,9 @@ def predict_command(
     xai_config: Optional[str],
     run_id_template: str,
     batch_size: int,
+    boot_n: int,
+    boot_seed: int,
+    audit_dir: Optional[str],
 ) -> None:
     """Score one locked cohort with one FD checkpoint (E1-E4: separate authorisation)."""
     context = _fd_context(Path(checkpoint))
@@ -461,6 +484,9 @@ def predict_command(
         xai_config=xai_config,
         run_id_template=run_id_template,
         batch_size=batch_size,
+        boot_n=boot_n,
+        boot_seed=boot_seed,
+        audit_dir=audit_dir,
     )
     _emit({"predictions": str(path), "tau": context["tau"], "cohort": cohort})
 
@@ -582,6 +608,17 @@ def xai_lock_command(
     default=False,
     help="Smoke only: needs an explicit --out-dir outside outputs/xai_final.",
 )
+@click.option(
+    "--baseline-cv-root",
+    default=None,
+    type=click.Path(file_okay=False),
+    help=(
+        "Stage-2 checkpoint root of the corrected baseline B (holds "
+        "densenet/densenet_512_logs/cv_record.json); its five fold G0 maps of every E3 "
+        "image are archived (protokol §13.1). Required when ptx498 is scored with "
+        "faithfulness; e.g. <repo>/results/stage2/runs/ckpt/ptx_stage2."
+    ),
+)
 @_translate_errors
 def xai_final_command(
     seed_values: Tuple[int, ...],
@@ -594,6 +631,7 @@ def xai_final_command(
     out_dir: Optional[str],
     device: Optional[str],
     no_faithfulness: bool,
+    baseline_cv_root: Optional[str],
 ) -> None:
     """Score the locked E3/E4 XAI cohorts with the one approved FD seed."""
     seeds = list(seed_values) if seed_values else _parse_seeds(seeds_text or "")
@@ -611,6 +649,7 @@ def xai_final_command(
             analysis_plan=analysis_plan,
             device=device,
             faithfulness=not no_faithfulness,
+            baseline_cv_root=baseline_cv_root,
         )
     )
 

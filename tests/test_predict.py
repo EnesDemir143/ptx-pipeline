@@ -14,6 +14,12 @@ from torch.utils.data import ConcatDataset, DataLoader, Dataset
 import pytorch_lightning as pl
 
 from sharpness_matters.ptx.corrected.frozen import sha256_file
+from sharpness_matters.ptx.utils.classification_eval import (
+    auroc_confidence_interval,
+    bootstrap_metric_ci,
+    cluster_bootstrap_metric_ci,
+    threshold_metrics,
+)
 
 from ptx3.config import compose_recipe, load_candidate, load_common, recipe_sha256
 from ptx3.data import Cohort
@@ -23,6 +29,7 @@ from ptx3.predict import (
     EXPOSURE_KEYS,
     FD_RECORD_NAME,
     _metrics_payload,
+    _patient_ids,
     init_exposure_log,
     predict_cohort,
     prediction_record_name,
@@ -976,6 +983,251 @@ def test_metrics_threshold_rule_is_inclusive_at_both_points():
     assert (half["fn"], half["tn"]) == (0, 0)
 
 
+def test_metrics_extended_threshold_cells_are_hand_computed():
+    labels = np.asarray([1, 1, 0, 0, 0, 0])
+    probs = np.asarray([0.9, 0.55, 0.4, 0.7, 0.52, 0.2])
+    metrics = _metrics_payload("chexlocalize", "run", labels, probs, 0.6, 50, 7)
+
+    # p >= 0.6: TP=1 (0.9), FP=1 (0.7), FN=1 (0.55), TN=3.
+    assert metrics["ppv"] == pytest.approx(0.5)
+    assert metrics["npv"] == pytest.approx(0.75)
+    assert metrics["ppv_ci"] == pytest.approx([0.012579117093425, 0.987420882906575])
+    assert metrics["npv_ci"] == pytest.approx([0.194120449683243, 0.993690536790290])
+    assert metrics["acc"] == pytest.approx(4.0 / 6.0)
+    assert metrics["f1"] == pytest.approx(0.5)
+    assert metrics["mcc"] == pytest.approx(0.25)
+    assert metrics["balanced_acc"] == pytest.approx(0.625)
+
+    # The same probabilities at p >= 0.5: TP=2, FP=2, FN=0, TN=2.
+    half = metrics["threshold_0_5"]
+    assert half["ppv"] == pytest.approx(0.5)
+    assert half["npv"] == pytest.approx(1.0)
+    assert half["ppv_ci"] == pytest.approx([0.067585986488543, 0.932414013511457])
+    assert half["npv_ci"] == pytest.approx([0.158113883008419, 1.0])
+    assert half["acc"] == pytest.approx(4.0 / 6.0)
+    assert half["f1"] == pytest.approx(4.0 / 6.0)
+    assert half["mcc"] == pytest.approx(0.5)
+    assert half["balanced_acc"] == pytest.approx(0.75)
+
+
+def test_metrics_cells_agree_with_the_stage2_threshold_metrics():
+    labels = np.asarray([1, 1, 0, 0, 0, 0])
+    probs = np.asarray([0.9, 0.55, 0.4, 0.7, 0.52, 0.2])
+    metrics = _metrics_payload("chexlocalize", "run", labels, probs, 0.6, 50, 7)
+    cells = threshold_metrics(labels, probs, 0.6)
+
+    # The existing counts/rates/intervals keep their own code path but must equal
+    # the stage-2 cells of the same operating point, cell by cell.
+    for key in (
+        "tp",
+        "fp",
+        "fn",
+        "tn",
+        "sensitivity",
+        "sensitivity_ci",
+        "specificity",
+        "specificity_ci",
+        "ppv",
+        "npv",
+        "ppv_ci",
+        "npv_ci",
+        "acc",
+        "f1",
+        "mcc",
+        "balanced_acc",
+    ):
+        assert metrics[key] == pytest.approx(cells[key]), key
+    half_cells = threshold_metrics(labels, probs, 0.5)
+    half = metrics["threshold_0_5"]
+    for key in (
+        "tp",
+        "fp",
+        "fn",
+        "tn",
+        "sensitivity",
+        "sensitivity_ci",
+        "specificity",
+        "specificity_ci",
+        "ppv",
+        "npv",
+        "ppv_ci",
+        "npv_ci",
+        "acc",
+        "f1",
+        "mcc",
+        "balanced_acc",
+    ):
+        assert half[key] == pytest.approx(half_cells[key]), key
+
+
+def test_metrics_extended_cells_are_none_when_a_denominator_is_empty():
+    labels = np.asarray([1, 1])
+    probs = np.asarray([0.2, 0.3])
+    metrics = _metrics_payload("chexlocalize", "run", labels, probs, 0.5, 20, 3)
+
+    # No predicted positive at p >= 0.5: TP=FP=0, FN=2, TN=0.
+    assert metrics["ppv"] is None
+    assert metrics["ppv_ci"] is None
+    assert metrics["npv"] == pytest.approx(0.0)
+    assert metrics["npv_ci"] == pytest.approx([0.0, 0.841886116991581])
+    assert metrics["acc"] == pytest.approx(0.0)
+    assert metrics["f1"] == pytest.approx(0.0)
+    # mcc needs all four confusion sums non-zero; balanced accuracy needs specificity.
+    assert metrics["mcc"] is None
+    assert metrics["balanced_acc"] is None
+
+
+def test_metrics_extended_cells_on_a_single_class_cohort():
+    labels = np.zeros(2, dtype=int)
+    probs = np.asarray([0.2, 0.8])
+    metrics = _metrics_payload("chexlocalize", "run", labels, probs, 0.5, 20, 3)
+
+    # p >= 0.5: TP=0, FP=1, FN=0, TN=1.
+    half = metrics["threshold_0_5"]
+    assert half["ppv"] == pytest.approx(0.0)
+    assert half["npv"] == pytest.approx(1.0)
+    assert half["f1"] == pytest.approx(0.0)
+    assert half["mcc"] is None
+    assert half["balanced_acc"] is None
+    assert metrics["auc"] is None and metrics["auprc"] is None
+    # A single-class cohort leaves no usable resample for the ranking/Brier intervals.
+    assert metrics["auroc_ci"] == [None, None]
+    assert metrics["auprc_ci"] is None
+    assert metrics["brier_ci"] is None
+    assert metrics["bootstrap"]["n_used"] == {"auroc": 0, "auprc": 0, "brier": 0}
+
+
+def test_metrics_brier_and_bootstrap_block_are_hand_computed():
+    labels = np.asarray([1, 1, 0, 0, 0, 0])
+    probs = np.asarray([0.9, 0.55, 0.4, 0.7, 0.52, 0.2])
+    metrics = _metrics_payload("chexlocalize", "run", labels, probs, 0.6, 200, 7)
+
+    squared = np.asarray([0.1, 0.45, 0.4, 0.7, 0.52, 0.2]) ** 2
+    assert metrics["brier"] == pytest.approx(float(squared.mean()))
+    assert metrics["brier_reference"] == pytest.approx((2.0 / 6.0) * (4.0 / 6.0))
+    assert metrics["acc_always_negative"] == pytest.approx(4.0 / 6.0)
+
+    auprc_boot = bootstrap_metric_ci(labels, probs, "auprc", n_bootstrap=200, seed=7)
+    brier_boot = bootstrap_metric_ci(labels, probs, "brier", n_bootstrap=200, seed=7)
+    assert metrics["auprc_ci"] == auprc_boot["ci"]
+    assert metrics["brier_ci"] == brier_boot["ci"]
+    assert metrics["bootstrap"]["n"] == 200
+    assert metrics["bootstrap"]["seed"] == 7
+    assert metrics["bootstrap"]["unit"] == "image"
+    assert metrics["bootstrap"]["n_clusters"] is None
+    assert metrics["bootstrap"]["ci_level"] == 0.95
+    assert metrics["bootstrap"]["auroc_unit"] == "image"
+    assert metrics["bootstrap"]["n_used"]["auprc"] == auprc_boot["n_used"]
+    assert metrics["bootstrap"]["n_used"]["brier"] == brier_boot["n_used"]
+    # Two positives out of six: single-class resamples occur and are counted out.
+    assert 0 < metrics["bootstrap"]["n_used"]["auprc"] < 200
+    low, high = metrics["brier_ci"]
+    assert 0.0 <= low <= high <= 1.0
+
+
+def test_metrics_bootstrap_n_used_auroc_matches_its_actual_draws():
+    labels = np.asarray([1, 1, 0, 0, 0, 0])
+    probs = np.asarray([0.9, 0.55, 0.4, 0.7, 0.52, 0.2])
+    metrics = _metrics_payload("chexlocalize", "run", labels, probs, 0.6, 50, 7)
+    reported = metrics["bootstrap"]["n_used"]["auroc"]
+
+    # Count the resamples stage 2's AUROC helper actually draws (spying on the
+    # `np.random.choice` it calls after `np.random.seed(seed)`), so the `auroc` cell
+    # is verified against real draws instead of being trusted because it is copied
+    # from the AUPRC count.
+    observed = []
+    real_choice = np.random.choice
+    state = np.random.get_state()
+
+    def spy(a, size=None, replace=True, p=None):
+        indices = real_choice(a, size=size, replace=replace, p=p)
+        observed.append(np.asarray(indices))
+        return indices
+
+    try:
+        np.random.seed(7)
+        np.random.choice = spy
+        lower, upper = auroc_confidence_interval(labels, probs, n_bootstrap=50)
+    finally:
+        np.random.choice = real_choice
+        np.random.set_state(state)
+
+    assert lower is not None and upper is not None
+    assert len(observed) == 50
+    usable = sum(
+        1 for indices in observed if np.unique(labels[indices]).size >= 2
+    )
+    assert usable == reported
+    # Two positives out of six: the count is a real subset, not the requested 50.
+    assert 0 < reported < 50
+
+
+def test_metrics_vindr_wide_subset_test_counts_hand_computed():
+    labels = np.asarray([1, 0, 1, 0, 0, 0])
+    probs = np.asarray([0.9, 0.8, 0.4, 0.7, 0.52, 0.2])
+    splits = np.asarray(["test", "test", "test", "val", "test", "val"])
+    metrics = _metrics_payload(
+        "vindr_wide", "run", labels, probs, 0.6, 50, 7, splits=splits
+    )
+
+    # test rows: (1, 0.9), (0, 0.8), (1, 0.4), (0, 0.52) -> n=4, n_pos=2.
+    subset = metrics["subset_test"]
+    assert subset["n"] == 4
+    assert subset["n_pos"] == 2
+    assert subset["prevalence"] == pytest.approx(0.5)
+    assert subset["threshold"] == 0.6
+    # p >= 0.6: TP=1 (0.9), FP=1 (0.8), FN=1 (0.4), TN=1 (0.52).
+    assert (subset["tp"], subset["fp"], subset["fn"], subset["tn"]) == (1, 1, 1, 1)
+    assert subset["sensitivity"] == pytest.approx(0.5)
+    assert subset["specificity"] == pytest.approx(0.5)
+    cp_half = [0.012579117093425, 0.987420882906575]
+    assert subset["sensitivity_ci"] == pytest.approx(cp_half)
+    assert subset["specificity_ci"] == pytest.approx(cp_half)
+    # p >= 0.5 on the test rows: TP=1, FP=2 (0.8, 0.52), FN=1, TN=0.
+    half = subset["threshold_0_5"]
+    assert (half["tp"], half["fp"], half["fn"], half["tn"]) == (1, 2, 1, 0)
+    assert half["sensitivity"] == pytest.approx(0.5)
+    assert half["specificity"] == pytest.approx(0.0)
+    assert half["specificity_ci"] == pytest.approx([0.0, 0.841886116991581])
+
+    # E1/E4 (and an E2-wide frame without the split column) carry no subset block.
+    assert "subset_test" not in _metrics_payload(
+        "chexlocalize", "run", labels, probs, 0.6, 20, 3, splits=splits
+    )
+    assert "subset_test" not in _metrics_payload(
+        "vindr_wide", "run", labels, probs, 0.6, 20, 3
+    )
+
+
+def test_metrics_label_any_view_keeps_its_plain_threshold_blocks():
+    labels = np.asarray([1, 1, 0, 0, 0, 0])
+    probs = np.asarray([0.9, 0.55, 0.4, 0.7, 0.52, 0.2])
+    metrics = _metrics_payload(
+        "vindr_wide",
+        "run",
+        labels,
+        probs,
+        0.6,
+        20,
+        3,
+        label_any=np.asarray([1, 0, 1, 0, 1, 0]),
+    )
+
+    view = metrics["label_any"]
+    for point in (view["tau"], view["threshold_0_5"]):
+        assert set(point) == {
+            "threshold",
+            "tp",
+            "fp",
+            "fn",
+            "tn",
+            "sensitivity",
+            "sensitivity_ci",
+            "specificity",
+            "specificity_ci",
+        }
+
+
 def _copied_checkpoint(trained, target_dir: Path):
     """A private copy of the trained checkpoint plus its FD record, retargeted."""
     checkpoint, recipe, dataset = trained
@@ -1294,3 +1546,288 @@ def test_predict_rejects_a_holdout_cv_record_the_fd_record_does_not_bind(
             device="cpu",
         )
     assert not (tmp_path / "predictions").exists()
+
+
+def test_metrics_patient_unit_clusters_ap_brier_and_rates_not_auroc():
+    labels = np.asarray([1, 0, 1, 0, 1, 1])
+    probs = np.asarray([0.9, 0.2, 0.8, 0.7, 0.55, 0.4])
+    patients = np.asarray(["p0", "p0", "p1", "p1", "p2", "p2"])
+    metrics = _metrics_payload(
+        "chexlocalize", "run", labels, probs, 0.6, 40, 9, patients=patients
+    )
+
+    assert metrics["uncertainty_unit"] == "patient"
+    assert metrics["bootstrap"]["unit"] == "patient"
+    assert metrics["bootstrap"]["n"] == 40
+    assert metrics["bootstrap"]["seed"] == 9
+    assert metrics["bootstrap"]["n_clusters"] == 3
+    # The single-model AUROC interval stays image-level by design.
+    assert metrics["bootstrap"]["auroc_unit"] == "image"
+    assert len(metrics["auroc_ci"]) == 2
+
+    auprc = cluster_bootstrap_metric_ci(
+        labels, probs, patients, "auprc", n_bootstrap=40, seed=9
+    )
+    brier = cluster_bootstrap_metric_ci(
+        labels, probs, patients, "brier", n_bootstrap=40, seed=9
+    )
+    assert metrics["auprc_ci"] == auprc["ci"]
+    assert metrics["brier_ci"] == brier["ci"]
+    assert metrics["bootstrap"]["n_used"]["auprc"] == auprc["n_used"]
+    assert metrics["bootstrap"]["n_used"]["brier"] == brier["n_used"]
+
+    # Rate intervals at both thresholds come from the same patient resamples, not
+    # from image-independent Clopper-Pearson.
+    from sharpness_matters.ptx.utils.classification_eval import (
+        cluster_bootstrap_threshold_ci,
+    )
+
+    tau_rates = cluster_bootstrap_threshold_ci(
+        labels, probs, patients, 0.6, n_bootstrap=40, seed=9
+    )
+    for name in ("sensitivity", "specificity", "ppv", "npv"):
+        assert metrics[f"{name}_ci"] == tau_rates[f"{name}_ci"]
+    half_rates = cluster_bootstrap_threshold_ci(
+        labels, probs, patients, 0.5, n_bootstrap=40, seed=9
+    )
+    assert metrics["threshold_0_5"]["sensitivity_ci"] == half_rates["sensitivity_ci"]
+    assert metrics["threshold_0_5"]["specificity_ci"] == half_rates["specificity_ci"]
+
+
+def test_metrics_vindr_wide_subset_test_reuses_scores_and_ci_policy():
+    labels = np.asarray([1, 0, 1, 0, 0, 0])
+    probs = np.asarray([0.9, 0.8, 0.4, 0.7, 0.52, 0.2])
+    splits = np.asarray(["test", "test", "test", "val", "test", "val"])
+    metrics = _metrics_payload(
+        "vindr_wide", "run", labels, probs, 0.6, 50, 7, splits=splits
+    )
+    subset = metrics["subset_test"]
+    test_labels = labels[splits == "test"]
+    test_probs = probs[splits == "test"]
+
+    from sklearn.metrics import roc_auc_score
+    from sharpness_matters.ptx.utils.classification_eval import (
+        average_precision_score,
+    )
+
+    assert subset["auroc"] == pytest.approx(
+        roc_auc_score(test_labels, test_probs), rel=1e-12
+    )
+    assert subset["auprc"] == pytest.approx(
+        average_precision_score(test_labels, test_probs), rel=1e-12
+    )
+    expected_boot = bootstrap_metric_ci(
+        test_labels, test_probs, "brier", n_bootstrap=50, seed=7
+    )
+    assert subset["brier_ci"] == expected_boot["ci"]
+    expected_auprc = bootstrap_metric_ci(
+        test_labels, test_probs, "auprc", n_bootstrap=50, seed=7
+    )
+    assert subset["auprc_ci"] == expected_auprc["ci"]
+    # The same extended confusion schema as the wide row's 0.5 block.
+    assert subset["threshold_0_5"]["threshold"] == 0.5
+    for key in ("ppv", "npv", "acc", "f1", "mcc", "balanced_acc"):
+        assert key in subset and key in subset["threshold_0_5"]
+
+
+def test_predict_rejects_nonpositive_boot_n_before_writing(trained, tmp_path):
+    checkpoint, recipe, dataset = trained
+    with pytest.raises(ValueError, match="positive"):
+        predict_cohort(
+            checkpoint,
+            "chexlocalize",
+            "fd_D01_seed11",
+            0.5,
+            recipe,
+            cohort=_cohort(dataset),
+            out_dir=tmp_path / "predictions",
+            logs_dir=tmp_path / "logs",
+            boot_n=0,
+            device="cpu",
+        )
+    assert not (tmp_path / "predictions").exists()
+    assert not (tmp_path / "logs").exists()
+
+
+def test_predict_verifies_fd_tau_against_the_winner_record(trained, tmp_path):
+    checkpoint, recipe, dataset, fd_record = _copied_checkpoint(trained, tmp_path)
+    plan, xai = _lock_settings(tmp_path, [("chexlocalize", "fd_D01_seed11")])
+    cv_record = tmp_path / "cv_record.json"
+    cv_record.write_text(
+        json.dumps(
+            {
+                "model_name": recipe["candidate_id"],
+                "img_size": IMG_SIZE,
+                "tau": 0.6,
+            }
+        ),
+        encoding="utf-8",
+    )
+    fd_record["winner_record"] = str(cv_record)
+    fd_record["winner_record_sha256"] = sha256_file(cv_record)
+    _write_record(tmp_path, fd_record)
+
+    with pytest.raises(RuntimeError, match="tau"):
+        predict_cohort(
+            checkpoint,
+            "chexlocalize",
+            "fd_D01_seed11",
+            0.5,
+            recipe,
+            cohort=_cohort(dataset),
+            record_path=cv_record,
+            out_dir=tmp_path / "predictions",
+            logs_dir=tmp_path / "logs",
+            plan_path=plan,
+            xai_config=xai,
+            device="cpu",
+        )
+    assert not (tmp_path / "predictions").exists()
+
+
+def test_predict_verifies_a_frozen_cohort_audit_before_building(trained, tmp_path, monkeypatch):
+    checkpoint, recipe, _ = trained
+    plan, xai = _lock_settings(tmp_path, [("chexlocalize", "fd_D01_seed11")])
+    manifest = tmp_path / "chexlocalize_cls.csv"
+    manifest.write_text("image_id,label\nx,1\n", encoding="utf-8")
+
+    import ptx3.predict as predict_module
+
+    monkeypatch.setattr(predict_module, "_cohort_manifest_path", lambda name: manifest)
+
+    def refuse(*args, **kwargs):
+        raise RuntimeError("audit not ready")
+
+    from sharpness_matters.ptx.corrected import data_checks
+
+    monkeypatch.setattr(
+        data_checks, "verify_existing_cohort_audit", refuse, raising=False
+    )
+    with pytest.raises(RuntimeError, match="audit not ready"):
+        predict_cohort(
+            checkpoint,
+            "chexlocalize",
+            "fd_D01_seed11",
+            0.5,
+            recipe,
+            out_dir=tmp_path / "predictions",
+            logs_dir=tmp_path / "logs",
+            plan_path=plan,
+            xai_config=xai,
+            device="cpu",
+        )
+    assert not (tmp_path / "predictions").exists()
+
+
+def test_predict_does_not_audit_an_explicit_cohort_override(trained, tmp_path, monkeypatch):
+    checkpoint, recipe, dataset = trained
+    plan, xai = _lock_settings(tmp_path, [("chexlocalize", "fd_D01_seed11")])
+    from sharpness_matters.ptx.corrected import data_checks
+
+    def fail(*args, **kwargs):
+        raise AssertionError("override must not require a frozen audit")
+
+    monkeypatch.setattr(
+        data_checks, "verify_existing_cohort_audit", fail, raising=False
+    )
+    csv_path = predict_cohort(
+        checkpoint,
+        "chexlocalize",
+        "fd_D01_seed11",
+        0.5,
+        recipe,
+        cohort=_cohort(dataset),
+        out_dir=tmp_path / "predictions",
+        logs_dir=tmp_path / "logs",
+        plan_path=plan,
+        xai_config=xai,
+        device="cpu",
+    )
+    assert csv_path.is_file()
+
+
+def test_predict_verifies_locked_oof_artifacts_for_a_stage2_cohort(
+    trained, tmp_path, monkeypatch
+):
+    checkpoint, recipe, dataset, fd_record = _copied_checkpoint(trained, tmp_path)
+    plan, xai = _lock_settings(tmp_path, [("chexlocalize", "fd_D01_seed11")])
+    manifest = tmp_path / "chexlocalize_cls.csv"
+    manifest.write_text("image_id,label\nx,1\n", encoding="utf-8")
+    cv_record = tmp_path / "cv_record.json"
+    cv_record.write_text(
+        json.dumps(
+            {
+                "model_name": recipe["candidate_id"],
+                "img_size": IMG_SIZE,
+                "tau": 0.5,
+            }
+        ),
+        encoding="utf-8",
+    )
+    fd_record["winner_record"] = str(cv_record)
+    fd_record["winner_record_sha256"] = sha256_file(cv_record)
+    _write_record(tmp_path, fd_record)
+
+    import ptx3.predict as predict_module
+    from sharpness_matters.ptx.corrected import data_checks, threshold
+
+    monkeypatch.setattr(predict_module, "_cohort_manifest_path", lambda name: manifest)
+    monkeypatch.setattr(
+        predict_module,
+        "_resolve_cohort",
+        lambda *args, **kwargs: _cohort(dataset),
+    )
+    monkeypatch.setattr(
+        data_checks,
+        "verify_existing_cohort_audit",
+        lambda *args, **kwargs: {
+            "record": {},
+            "path": str(tmp_path / "audit.json"),
+            "manifest_sha256": "x",
+            "ready": True,
+            "blocking": [],
+            "unverified": [],
+        },
+        raising=False,
+    )
+
+    def refuse(*args, **kwargs):
+        raise RuntimeError("OOF artifacts missing")
+
+    monkeypatch.setattr(threshold, "verify_oof_artifacts", refuse)
+
+    with pytest.raises(RuntimeError, match="OOF artifacts"):
+        predict_cohort(
+            checkpoint,
+            "chexlocalize",
+            "fd_D01_seed11",
+            0.5,
+            recipe,
+            record_path=cv_record,
+            out_dir=tmp_path / "predictions",
+            logs_dir=tmp_path / "logs",
+            plan_path=plan,
+            xai_config=xai,
+            device="cpu",
+        )
+    assert not (tmp_path / "predictions").exists()
+
+
+def test_patient_ids_reject_missing_values_before_inference():
+    base = dict(
+        dataset=None,
+        ids=[],
+        labels=np.asarray([], dtype=int),
+        sources=[],
+        label_columns=[],
+    )
+    good = Cohort(
+        extra_columns=[(None, "patient_id", ["p0", "p0"])],
+        **base,
+    )
+    assert _patient_ids(good, "chexlocalize").tolist() == ["p0", "p0"]
+    for values in (["p0", None], ["p0", float("nan")], ["p0", ""], ["p0", "nan"]):
+        bad = Cohort(extra_columns=[(None, "patient_id", values)], **base)
+        with pytest.raises(ValueError, match="patient_id"):
+            _patient_ids(bad, "chexlocalize")
+    assert _patient_ids(Cohort(extra_columns=[], **base), "holdout") is None

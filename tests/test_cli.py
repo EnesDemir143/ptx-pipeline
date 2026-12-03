@@ -184,6 +184,14 @@ def test_xai_final_forwards_the_seeds_and_the_plan(tmp_path, monkeypatch):
     assert captured["plan_path"] == str(plan)
     assert captured["analysis_plan"] == str(analysis_plan)
     assert captured["faithfulness"] is True
+    # no invented default: the runner refuses E3 without an explicit baseline root
+    assert captured["baseline_cv_root"] is None
+
+    result = _invoke(
+        "xai", "final", "--seeds", "11", "--baseline-cv-root", str(tmp_path / "b"),
+    )
+    assert result.exit_code == 0, result.output
+    assert captured["baseline_cv_root"] == str(tmp_path / "b")
 
 
 def test_report_seeds_writes_the_descriptive_summary(tmp_path):
@@ -266,7 +274,6 @@ def _locked_xai(tmp_path: Path) -> Path:
     payload["selected"] = {
         "l_option": "head_conv",
         "geometry": "full_extent",
-        "cam_threshold": 0.5,
     }
     payload["margins"] = {
         "delta_F": 0.01,
@@ -274,7 +281,6 @@ def _locked_xai(tmp_path: Path) -> Path:
         "eps_AUPRC": 0.01,
         "delta_L": 0.01,
     }
-    payload["divergence_min_fraction"] = 0.5
     payload["area_tertiles"] = [0.02, 0.06]
     payload["bootstrap"] = {"n": 10, "seed": 42}
     path = tmp_path / "configs" / "xai.yaml"
@@ -713,6 +719,41 @@ def test_predict_derives_recipe_record_and_tau_from_the_fd_record(tmp_path, monk
     assert captured["plan_path"] == str(plan)
     assert captured["xai_config"] == str(xai)
     assert captured["run_id_template"] == "fd_{winner}_seed{seed}"
+
+
+def test_predict_forwards_the_bootstrap_settings(tmp_path, monkeypatch):
+    checkpoint, _, plan, xai = _fd_layout(tmp_path)
+    captured = {}
+
+    def fake_predict_cohort(checkpoint_path, cohort, run_id, tau, **kwargs):
+        captured.update(kwargs)
+        return tmp_path / "prediction.csv"
+
+    monkeypatch.setattr(cli_module, "predict_cohort", fake_predict_cohort)
+    base = (
+        "predict",
+        "--checkpoint",
+        str(checkpoint),
+        "--cohort",
+        "holdout",
+        "--run-id",
+        "fd_D01_seed11",
+        "--seen-by",
+        "tester",
+        "--analysis-plan",
+        str(plan),
+        "--xai-config",
+        str(xai),
+    )
+    result = _invoke(*base)
+    assert result.exit_code == 0, result.output
+    assert captured["boot_n"] == 2000
+    assert captured["boot_seed"] == 42
+
+    result = _invoke(*base, "--boot-n", "10000", "--boot-seed", "3")
+    assert result.exit_code == 0, result.output
+    assert captured["boot_n"] == 10000
+    assert captured["boot_seed"] == 3
 
 
 def test_predict_no_longer_accepts_an_e5_manifest_option():
