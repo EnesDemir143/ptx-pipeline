@@ -3,11 +3,14 @@
 **Belgenin amacı:** `ptx-pipeline` hattının kurulumunu, çalıştırma sırasını ve her
 adımın yetki durumunu tanımlamak.
 
-**Güncelleme amacı (30 Kasım 2026):** Kodun `G0_blur`/Kapı-R kontrolünden
-arındırılmasını ve 30 Kasım kilit/kurtarma sertleştirmelerinin
-(`xai_lock_record.json`, FD `.inprogress`/`--recover-crashed`, koşullu aday
-`round1` bağı, oturum kapsamlı ağsız-model test kuralı) belgelenmesini işlemek;
-bayat yol, sürüm ve test-kapsamı ifadelerini düzeltmek.
+**Güncelleme amacı (3 Aralık 2026):** 3 Aralık 2026'da uygulanan inceleme
+düzeltmelerinin (`cohort-audit`/`verify-cohort-audit`, `oof_completion.json` zinciri,
+XAI maliyet kaydı, `p_adjusted`/`correction_applied`, E3↔E4 H koşulları, bootstrap
+ön denetimi, eğitim tahmin tanısı, rastgele-sıra ROAD serisi ve
+`ptx3.report.publication.publish_run`) kod durumunu belgelemek (§4). Açık kararlar
+(A3, A4, A6, A8–A12) ve M §17 dosya adı düzeni kapatılmaz; kod hâlâ gerçek veriyle
+uçtan uca koşulmadığı için hiçbir madde "doğrulandı" diye yazılmaz. Değişiklik öncesi
+kopya: `README-yedek2-2026-12-03.md`.
 
 **Güncel durum:** B/Aşama-3 E5'i değerlendirmez; E5 yalnız A/stage-1 tarihsel kaydındadır. E2 18.000
 görüntülük `vindr_wide` kohortudur ve resmî-test görünümü aynı tahminlerin `split == "test"` alt
@@ -18,6 +21,20 @@ kilitli analiz planlarını ve kilitli `configs/xai.yaml`'ı ister; her tahmin k
 test, build, eğitim veya çıkarım sonucunu bildirmez; burada anılan `206 passed` kaydı tarihseldir**
 (stage2 `bda734d` ağacı; `docs/uygulama-raporu.md` §1) ve güncel ağacın doğrulaması bu belgenin kapsamı
 dışındadır.
+
+**3 Aralık 2026 durumu (ayrıntı §4):** `configs/xai.yaml` CAM eşiklerini `{0,25; 0,50; 0,75}`
+olarak sabitler (A7); `selected.cam_threshold` ve `divergence_min_fraction` alanları
+kaldırılmıştır. Kod okumasıyla A5 (ROAD/deletion/insertion parametreleri), B1 (G0–HiResCAM
+ayrışma özeti), B4 (ham CAM `.npz` kaydı), A1/A2 (kapı ailelerinin plan ön-kaydı) ve #9
+(`cost_total` = gözlenen eğitim görüntüsü × 3 × F_fwd; `ptx3.cost` ölçüm aracı) için kod
+bulundu. 3 Aralık'ta eklenen denetimler de kod okumasıyla belgelendi: kohort denetimi
+(`cohort-audit`/`verify-cohort-audit`) ve `predict` öncesi `verify_existing_cohort_audit`;
+OOF tamamlanma kaydı `oof_completion.json`; XAI süre/bellek kaydı; analiz çıktısında
+`p_adjusted`+`correction_applied`; XAI maliyet alt kümesinin manifest hash'i ve ayrı
+`id_digest`'i; rastgele-sıra ROAD serisi. Bunların **hiçbirinin test/çalışma sonucu bu
+belgede bildirilmez** ve XAI entegrasyonu tamamlandı diye **iddia edilmez**. S kapısı (A3),
+marjlar (A4), K4 (A6), geometri/L tensörü (A8), kalibrasyon (A9), vaka seçimi (A10), E1
+karar kuralı (A11) ve E2 ikinci etiket seti (A12) açıktır; ayrıntı §4.3–§4.4'tedir.
 
 `sharpness-matters` deposunun `stage2-corrected` dalını (B = düzeltilmiş baseline)
 **editable yol bağımlılığı** olarak içe aktaran kendi hattımız. Bu paket yalnız kod ve
@@ -46,18 +63,19 @@ uv sync --python 3.8.20 --extra dev     # testler için --extra dev
 uv run python -c "import ptx3, sharpness_matters.ptx.corrected.frozen as f; print(f.manifest_dir())"
 ```
 
-**Bu makinedeki stage2 yolu `../sharpness-matters-stage2`'dir.** `pyproject.toml`
-editable kaynağı `../../ref-source-code/sharpness-matters` olarak gösterir; bu yol bu
-makinede **çözülmez** (`ref-source-code` dizini yok). `pyproject.toml` bu belge
-kapsamında değiştirilmemiştir; `uv sync`/`uv run` çalışmadan önce kaynak yolunun
-`../sharpness-matters-stage2`'ye bağlanması gerekir. Yol bağlandığında son komut o
-checkout'un `manifests` dizinini yazmalıdır.
+**Bu makinedeki stage2 yolu `../sharpness-matters-stage2`'dir** (dizin mevcut, dal
+`stage2-corrected`; çalışma ağacında commit edilmemiş değişiklikler var, ör. `analysis.py`).
+`pyproject.toml` ve `uv.lock` editable kaynağını bu çalışma ağacında
+`../sharpness-matters-stage2` olarak gösterir (2 Aralık 2026 itibarıyla; eski değer
+`../../ref-source-code/sharpness-matters` idi ve çözülmüyordu). Bu değişiklik
+commit edilmemiştir. `uv sync`/`uv run` bu belge için **çalıştırılmadı**; son komutun
+`manifests` dizinini yazdığı doğrulanmadı.
 
-Kilit dosyası stage-2 `uv.lock` tercih edilerek çözüldü; ancak bu ağaçta kurulu paket
-sürümlerinin stage-2 `.venv` ile birebir aynı olduğu **doğrulanmadı** (bu `.venv`
-içinde yalnız `_virtualenv*` var; `uv.lock` bu ağaçtaki kurulumu kanıtlamaz ve
-`pyproject.toml`'daki editable stage2 yolu bu makinede çözülmüyor). Pin yükseltme
-kararı ekip onayına bağlıdır.
+Kilit dosyası `uv.lock`'un bu ağaçtaki kurulumu kanıtlamadığı ve kurulu paket
+sürümlerinin birebir aynı olduğu **doğrulanmadığı** için pin yükseltme kararı ekip
+onayına bağlıdır. 3 Aralık 2026'da `../sharpness-matters-stage2/.venv` dizini artık
+**mevcuttur** (önceki "yok" kaydı bayatlamıştır); bu, kurulumun bu ağaçla uyumlu
+olduğunu kanıtlamaz ve `uv sync` bu belge için yine çalıştırılmamıştır.
 
 ## 2. Çalıştırma sırası
 
@@ -97,6 +115,16 @@ ister.
    Tamamlanmış bir CV sessizce tekrar koşmaz (kayıt varsa hata verir). `run_meta.json`
    `init_weights_sha256` (yalnız ImageNet gövdesi) ve `pretrained_tag` alanlarını taşır;
    aynı adayın fold'ları aynı başlangıç ağırlığıyla başlamalıdır, aksi hâlde CV yazılmaz.
+   OOF çıktısı son olarak write-once `oof_completion.json` (+ `.sha256`) yazar; bu kayıt
+   `oof_predictions.csv`, τ ızgarası ve OOF özetinin SHA-256'larını ve kilitli τ'yu bağlar.
+   `select.load_run` ve stage-2 baseline değerlendirmesi `verify_oof_artifacts` ile kaydı
+   ve artefakt baytlarını yeniden doğrular; eksik/kilitsiz/değişmiş kayıt sıralamaya
+   girmez. `run_meta.json` ayrıca M §15.6 tanı kaydını taşır: her fold'un geri yüklenen
+   en iyi checkpoint'inin artırmasız fold-train tahminleri
+   `trainpred_<id>_512_ids.csv` (`image_id,label,prob,fold,checkpoint`), τ ve 0,5
+   eşiklerinde eğitim metrik blokları. Bu tanı seçime, eşiğe ve erken durdurmaya girmez;
+   tanı adımı başarısız olursa CV kaydı ayakta kalır ve `run_meta.json` durumu açıkça
+   `failed` yazar.
 5. **1. tur seçim** — D01–D10 sıralanır, §8.4.4 açılış kuralları D11–D13'ü üretir:
    ```bash
    uv run ptx3 select round1              # runs/selection/round1.json
@@ -144,7 +172,11 @@ ister.
    ```bash
    uv run ptx3 fd --seed 11
    ```
-   Çıktı: `runs/fd/<winner>/seed_11/{final.ckpt,fd_record.json}`.
+   Çıktı: `runs/fd/<winner>/seed_11/{final.ckpt,fd_record.json}`. FD, son checkpoint
+   üzerinde aynı artırmasız geliştirme bölmesinden M §15.6 tanısını da yazar:
+   `trainpred_fd_<winner>_seed_<s>_512_ids.csv` (`image_id,label,prob,fold,checkpoint`;
+   FD'de `fold` yoktur) ve `fd_record.json` içinde kilitli τ ile 0,5 eşiğinde eğitim
+   metrik blokları. Bu tanı seçime girmez; τ burada yalnız tanı olarak raporlanır.
 9. **[AYRI YETKİ] OOF XAI pilotu** — kazananın 5 fold checkpoint'i; her GT-pozitif
    görüntü **yalnız kendi val fold'unun** modeliyle açıklanır; B kapısı ortalama maskesi
    fold dışındakilerden hesaplanır (sızıntı yok). Çıktı `outputs/xai_oof/<winner>/`:
@@ -154,21 +186,31 @@ ister.
    `xai.yaml`'daki `road.seed` taban seed'i, `image_id` ve yüzdelik dilimden
    türetilir ve kullanılan taban seed `summary.json`'da `road_seed` olarak yazılır;
    `faithfulness.csv`'deki `seed` kolonu ROAD'ın seed'i DEĞİLDİR (OOF'ta bootstrap,
-   finalde FD seed'i).
+   finalde FD seed'i). Tam (faithfulness'lı) pilot `outputs/xai_oof/<winner>/xai_cost.json`
+   (+ `.sha256`) yazar; ölçüm, referans ve `status: "partial"` kuralları adım 13'teki
+   final kaydıyla aynıdır; alt küme OOF'ta fold manifestinin, finalde kohort
+   manifestinin gerçek dosya SHA-256'sı + sabit seed + `image_id`'den türetilir.
+   ROAD'ın kendi rastgele-sıra kontrolü ayrı bir `random_road_*`
+   serisidir (`random_road_morf`, `random_road_lerf` ve `*_full`/`*_curve`/`*_repeats`
+   sütunları); A5/M §15.13 gereği en az 5 tekrar zorunludur ve 5'ten az tekrar
+   reddedilir. Bu seri, deletion/insertion için korunan rastgele-sıra kontrollerinden
+   ayrıdır ve karıştırılmaz.
    ```bash
    uv run ptx3 xai oof                    # (--no-faithfulness yalnız duman testi için)
    # duyarlılık karşılaştırması: --geometry full_extent|center_aligned (adım 10)
    ```
-10. **`xai.yaml`'ı doldur ve kilitle** — pilot çıktısından `selected.*`, `margins.*`,
-    `divergence_min_fraction`, `area_tertiles` yazılır, `status: approved` yapılır. Null
+10. **`xai.yaml`'ı doldur ve kilitle** — pilot çıktısından `selected.l_option`,
+    `selected.geometry`, `margins.*` ve `area_tertiles` yazılır (CAM eşiği seçilmez:
+    eşikler A7 gereği sabittir; `selected.cam_threshold` ve `divergence_min_fraction`
+    kaldırıldı), `status: approved` yapılır. Null
     alan varken kilit **reddeder** ve eksik alanları adlarıyla söyler. Kilit ZORUNLU
     `--oof-dir` ister: o dizindeki `summary.json`'un `geometry` değeri ile
     `selected.geometry` eşit ve geçerli bir kural olmalıdır (`center_aligned` ↔
     `full_extent`); kilide giren OOF dizini seçilen kuralla koşulmuş olmalıdır. Kilit
     ayrıca pilotun `faithfulness` değerinin `true` olmasını, pilotun `winner` değerinin
-    kilitli `fd_plan.json` kazananıyla eşit olmasını ve `selected.l_option`,
-    `selected.cam_threshold` değerlerinin pilotun kaydettiği listelerde bulunmasını
-    zorlar. `--fd-plan` varsayılan
+    kilitli `fd_plan.json` kazananıyla eşit olmasını, `selected.l_option` değerinin
+    pilotun kaydettiği listede bulunmasını ve `xai.yaml` `thresholds` değerinin sabit A7
+    kümesi olup pilotun kaydettiği eşiklerle eşleşmesini zorlar. `--fd-plan` varsayılan
     `runs/selection/fd_plan.json`'dur ve kilitli olmalıdır.
     Pilot `summary.json`'a kanonik bir `settings` bloğu yazar (road seed/yüzdelikler,
     deletion, `identity_rtol`, sanity, bootstrap, füzyon katmanları,
@@ -206,7 +248,7 @@ ister.
 11. **Analiz planlarını ÖN-KAYDET + insan kilidi** — planlar **hiçbir tahmin/XAI çıktısı
     yokken** yazılır: her giriş yolu adlandırma kuralından üretilir; tek girdiler
     **kilitli** `runs/selection/fd_plan.json` (kazanan + onaylı tek seed) ve **kilitli**
-    `configs/xai.yaml`'dır (`selected.l_option`, `selected.cam_threshold`). Bu yüzden
+    `configs/xai.yaml`'dır (`selected.l_option`, `selected.geometry`). Bu yüzden
     plan, adım 10'daki `xai lock`'tan **sonra**
     yazılır. Komut iki dosya yazar ve **kilitlemez**; kilitleme ayrı insan adımıdır.
     Hedef FD tahmin CSV'si veya XAI CSV'si zaten varsa plan **reddedilir** (ön-kayıt
@@ -263,7 +305,24 @@ ister.
     ```
     Cohortlar: `holdout` (E1), `vindr_wide` (E2; resmî test görünümü aynı CSV'den
     `split == "test"` ile türetilir), `chexlocalize` (E4), `ptx498` (E3). E5 bu
-    hattın değerlendirme satırı değildir (A kaydı). `fd_record.json` checkpoint ile
+    hattın değerlendirme satırı değildir (A kaydı). Kohort stage-2'den kurulacaksa,
+    `build_cohort`'tan **önce** o kohortun dondurulmuş manifesti için önceden yazılmış
+    denetim kaydı `verify_existing_cohort_audit` ile doğrulanır (üretmez/onarmaz;
+    kayıt yoksa veya manifest baytları kayıttaki SHA-256 ile uyuşmazsa kohort
+    açılmaz). Kayıt üretimi ve doğrulaması stage-2 CLI'sindedir:
+    ```bash
+    uv run python -m sharpness_matters.ptx.corrected.data_checks cohort-audit \
+      --input <spec.json> --out reports/cohort_audit
+    uv run python -m sharpness_matters.ptx.corrected.data_checks verify-cohort-audit \
+      --cohort <ad> --manifest <manifest.csv>
+    ```
+    Kayıtlar `<audit_dir>/cohort_audit_<kohort>_<tarih>.json` olarak yazılır (M §17
+    dosya adı düzeni hâlâ açıktır; bu ad geçicidir), manifest **dosya baytlarının**
+    SHA-256'sını taşır. Kısmi hasta kimliği veya bilinmeyen karşı taraf kapsamı
+    yüzünden boş kesişim `doğrulanamadı` diye raporlanır, `örtüşme yok` diye
+    yazılmaz; gerçek ortak ID bulunursa `örtüşme bulundu`. `predict` ayrıca
+    `--audit-dir` ile varsayılan `reports/cohort_audit` dışındaki dizini gösterir.
+    `fd_record.json` checkpoint ile
     aynı dizinde **ve kilitli** olmalıdır (`fd_record.json.sha256` eşleşmeli; kayıt
     yalnız checkpoint'in dizininden okunur, argümanla değiştirilemez). Kayıt
     checkpoint'i adlandırmıyorsa, `checkpoint_sha256` dosyanın özetiyle,
@@ -278,9 +337,20 @@ ister.
     eşiğinde `tp, fp, fn, tn`, Clopper–Pearson %95 `sensitivity_ci`/`specificity_ci`
     ve ikinci çalışma noktası `threshold_0_5`; `ptx498`'de yalnız pozitif sınıf
     (`threshold, tp, fn, sensitivity, sensitivity_ci`); `vindr_wide`'da ayrıca
-    `label_any` bloğu. Aynı koşu dizinine kohort başına write-once
-    `<cohort>_prediction_record_<run_id>_<img_size>.json` de yazılır. Kalibrasyon ve
-    çıkarım/XAI süre-bellek alanları henüz yoktur.
+    `label_any` bloğu ve aynı tahminlerin `split == "test"` satırlarından
+    `subset_test` bloğu (AUROC/AUPRC/Brier + seeded aralıklar, τ/0,5 karışıklık
+    hücreleri). Aynı koşu dizinine kohort başına write-once
+    `<kohort>_prediction_record_<run_id>_<img_size>.json` de yazılır. Bootstrap
+    parametreleri çalıştırmadan **önce** `validate_bootstrap_policy` ile doğrulanır
+    (`--boot-n`, varsayılan 2000; `--boot-seed`, varsayılan 42; geçersiz değer
+    kohort açılmadan hata verir) ve `metrics.json` `bootstrap` bloğunda `n`, `seed`,
+    `n_used`, birim ve `auroc_unit: "image"` istisnasını taşır. τ ve 0,5 blokları aynı
+    genişletilmiş karışıklık/eşik şemasını kullanır; baseline ve FD satırları ortaktır. E4'te hasta-kümeli
+    bootstrap AUPRC/Brier ve eşik oranı aralıklarını üretir; tek-model AUROC aralığı
+    görüntü düzeyinde kalır. **Kalibrasyon** ölçüsü olarak yalnız Brier vardır; eğim/kesişim
+    gibi Brier ötesi kalibrasyon (A9) açık karardır. `predict` çıkarım süresi/tepe
+    belleği yazmaz; XAI süre/tepe bellek kaydı `xai oof` ve `xai final` tam
+    koşularında (adım 9 ve 13) vardır.
 13. **[AYRI YETKİ] Final XAI** — kohort, maske veya checkpoint okunmadan önce kilitli
     ana analiz planı, `_h` kardeşi ve kilitli `configs/xai.yaml` (yanında
     `xai_lock_record.json` ile) doğrulanır. Kilitli `fd_plan.json` ve seed'in kilitli
@@ -303,8 +373,31 @@ ister.
     okunmadan önce geçerli bir kural olarak doğrulanır. Çıktılar **write-once**:
     `seed_<s>/summary.json` varsa koşu reddeder, her CSV'nin yanına `.sha256` yazılır.
     ```bash
-    uv run ptx3 xai final --seed 11    # outputs/xai_final/seed_11/
+    uv run ptx3 xai final --seed 11 \
+      --baseline-cv-root <stage2-ckpt-root>   # outputs/xai_final/seed_11/
     ```
+    E3 (`ptx498`) faithfulness ile skorlanırken `--baseline-cv-root` **zorunludur**
+    (yalnız `--no-faithfulness` duman koşusunda atlanabilir; örn. kök
+    `<repo>/results/stage2/runs/ckpt/ptx_stage2`). Kod, `densenet/densenet_512_logs/cv_record.json`
+    kaydını okur, tam olarak fold 0..4 ve `k_folds = 5` ister, her fold checkpoint'inin
+    SHA-256'sını kayıtla karşılaştırır (başka makinenin yolu varsa dosya adı
+    `checkpoints/fold_<k>/` altında aranır) ve her E3 görüntüsünün 5 fold G0 haritasını ayrı
+    `baseline_cv/` imzalı arşivine yazar; arşiv ancak `baseline_cv.json` oluşunca tamdır.
+    **Gerçek baseline model üretimi bu belge için koşulmadı** (kod okuması). Seed
+    dizini `summary.json` olmadan varsa (yarım önceki koşu) kod onu otomatik taşımaz veya
+    silmez, açık hata verir; dizini elle kenara alın veya yeni `--out-dir` kullanın.
+    Tam (faithfulness'lı) koşu ayrıca `seed_<s>/xai_cost.json` (+ `.sha256`) yazar:
+    yöntem başına süre ve **ölçüm penceresinin toplam tepe belleği** (artımlı değil;
+    model ve girdiler dahil), `plain_inference` referansı aynı cihazda float32 ileri
+    geçiş, `peak_delta_vs_plain_inference` iki ayrı ölçümün farkıdır ve negatif
+    olabilir. Hata veren yöntem `failed` olarak işaretlenir ve diğerleri koşar; plain
+    referans hata verirse üst düzey `status: "partial"`, bütün yöntemler başarısızsa
+    `failed` olur. HiResCAM kimliği geçmezse H "not_tested", ortalama maske
+    "not_measured" olarak yazılır. Alt küme, kohortun **gerçek dondurulmuş
+    manifest dosyasının SHA-256'sı** + sabit seed + `image_id`'den türetilir; manifest
+    hash'i yoksa yalnız seed kullanılır ve bu eksiklik kaydedilir. Seçilen sıranın
+    kendi `id_digest`'i ayrıca kaydedilir ve manifest hash'i ID'lerden sentezlenmez. Duman koşusu (`--no-faithfulness`) maliyeti `status: "skipped"`
+    olarak kaydeder. Bu kayıt gerçek donanımda **ölçülmedi**.
 14. **Stage-2 analizi** — planlar ve girdileri hazır olduktan sonra iki plan ayrı ayrı
     koşulur:
     ```bash
@@ -317,13 +410,37 @@ ister.
     tekrarladığı için iş akışında gereksizdir.
     Stage-2 her aile için bir CSV yazar ve CSV'de **karşılaştırma başına bir satır**
     bulunur; bu bir tahmin dosyası değil, sonuç tablosudur (`comparison_id`, `n`,
-    `estimate`, `ci_low`, `ci_high`, `p_raw`, `p_bh`, `reject` vb.).
+    `estimate`, `ci_low`, `ci_high`, `p_raw`, `p_adjusted`, `correction_applied`,
+    `reject` vb.). `p_adjusted`, ailenin kayıtlı düzeltmesinden (`bh` veya `holm`)
+    sonraki değerdir ve tek karşılaştırmalı ailede `p_raw`'a eşittir;
+    `correction_applied` üretilen yöntemi adlandırır (`bh`, `holm` veya düzeltme
+    uygulanmayan kapı ailesi/E4-XAI için `none`). Kapı satırları ayrıca
+    `p_gate`/`lower_bound`/`decision` taşır ve `reject` kapı kararını tekrarlar.
     `outputs/analysis/e2_official_test_subset.csv` tek satırlık sonuç tablosudur ve
     `n` değeri 3.000 resmî test görüntüsüdür; `e2_main.csv` ve `e2_label_any.csv`
-    aynı geniş kohortun 18.000 görüntüsünü kullanır. E2 ailelerinde `p_raw`/`p_bh`/
-    `reject` kolonları **betimseldir**; stage-2 şemasında karar-dışı kip olmadığından
-    E2 için "anlamlı/anlamsız" dili kurulmaz (protokol §11.2). BH her ailede tek
-    karşılaştırma için çalışır (`m = 1`, `p_bh = p_raw`).
+    aynı geniş kohortun 18.000 görüntüsünü kullanır. E2 ailelerinde `p_raw`/
+    `p_adjusted`/`reject` kolonları **betimseldir**; stage-2 şemasında karar-dışı kip
+    olmadığından E2 için "anlamlı/anlamsız" dili kurulmaz (protokol §11.2). BH her
+    ailede tek karşılaştırma için çalışır (`m = 1`, `p_adjusted = p_raw`).
+15. **Yayın tabloları/figürleri** — `ptx3.report.publication.publish_run` kayıtlı
+    E1/E2/E3/E4 CSV/JSON artefaktlarından tablo ve figür verisini üretir; yeniden
+    eğitmez, checkpoint skorlamaz ve kayıtlı çıkarım kararını yeniden hesaplamaz.
+    Eksik girdi dosyayı ve onu yazan komutu adlarıyla hata olarak söyler; HiResCAM CSV'si
+    yoksa "not_tested" yazar (sıfır değil). Kapı p-değerleri/marjları (A2/A4), S kuralı
+    (A3), K4 köprüsü (A6), CAM geometrisi (A8), kalibrasyon (A9), Fig. 6 vaka seçimi
+    (A10), E1 karar kuralı (A11) ve E2 ikinci etiket kapsamı (A12) **üretilmez**.
+    Modülün şu an ayrı bir CLI komutu **yoktur**; `publish_run(...)` Python'dan
+    çağrılır (argümanlar: B tahmin dizini, FD tahmin kökü, XAI kökü, seed, run_id,
+    çıktı dizini):
+    ```bash
+    uv run python -c "from ptx3.report.publication import publish_run; \
+      publish_run('outputs/predictions/<B_run>', 'outputs/predictions', \
+      'outputs/xai_final', 11, 'fd_<winner>_seed11', 'outputs/publication')"
+    ```
+    `matplotlib` `pyproject.toml` bağımlılıklarında **bildirilmemiştir**
+    (figürler için gereken import çalışma anında yapılır); figürsüz `figures=False`
+    çağrısı bu bağımlılığı istemez. Bu modül gerçek artefaktlarla uçtan uca
+    **koşulmadı**.
 
 ## 3. Notlar
 
@@ -385,3 +502,91 @@ ister.
   eşlikleriyle) henüz donmamıştır ve stage2 `config.yaml` veri yolları yazarın macOS
   yollarıdır; bu yüzden E2 çıkarımı hâlâ koşulamaz. Gerçek koşudan önce manifest
   donmalı ve veri kökleri yerelleştirilmelidir.
+
+## 4. 2–3 Aralık 2026 kararları: kod durumu ve açık noktalar
+
+**Kanıt düzeyi.** Bu bölüm kodun (`git` çalışma ağacı, 2–3 Aralık 2026) okunmasına dayanır.
+Aşağıdaki "kodda var" ifadeleri bir yapının yazıldığını söyler; test, build, eğitim veya
+çıkarım çalıştırılmadı ve sonucu bildirilmez. XAI entegrasyonu eşzamanlı sürdüğü ve final
+runner'ın protokole uygunluğu ayrıca doğrulandığı için **entegrasyonun tamamlandığı iddia
+edilmez**. Karar kaynağı: `enesin_attıkları/kalan-acik-maddeler-ve-cozumler-2026-12-01.md`;
+çekinceler: `research/*-20261202.md`.
+
+### 4.1 Onaylanan kararlar (A1, A2, A5, A7, B1, B4, #9)
+
+| Karar | Kodda ne var | Çekince (bağımsız araştırma raporu) |
+|---|---|---|
+| A1/A2 kapı ailesi | `report plan`, her kapıyı (B, F, lokalizasyon; H ve L kolu) ayrı `saliency_gate` ailesi olarak ön-kaydeder: `alpha = 0,025` tek yönlü, `B = 10.000`, kollar arası düzeltme yok; ikincil metrikler PTX-498'de tek Holm ailesidir; E4-XAI (hasta birimi) yalnız güven aralığı verir. Marjlar sonlu ve ≥ 0 olmalı, negatif/sonlu olmayan değer reddedilir. Stage-2 `saliency_gate` ve `arms.csv`/`arms.json` (kol başına `pmax`, `conditional_on_s`) stage2 çalışma ağacında vardır (**commit edilmemiş**; Main bildirimine göre entegre edildi, bu belge için çalıştırılmadı). | Kollar arası düzeltmesizlik birleşim sınırından gelir (FWER ≤ 0,05); co-primary analojisi yalnız **kol içi** kapılar içindir. `p = (1+#)/(B+1)` biçimi Davison–Hinkley/North vd. ile uyumludur; ancak merkezlenmemiş eşli bootstrap sıfır altında üretilmediğinden bu **geçerli null p-değeri değil, birinci mertebe yaklaşık** bir kuyruk olasılığıdır (raporun yapay simülasyonunda tip-I hata 0,009–0,070). `p ≤ 0,025 ⇔ L > m` cebirsel bir tutarlılıktır, düzey kanıtı değil. |
+| A5 sadakat | ROAD: 32×32 px atom ızgarası, birincil ROAD-MoRF silinen %{10..50} AOPC'si, ikincil %{10..90} eğrisi; deletion/insertion atom ızgarasında, insertion bulanık tuvalden; ≥5 rastgele-sıra tekrarı; seed'ler SHA-256 ile türetilir. | Yöntem iskeleti (ROAD, AOPC, deletion/insertion) literatürdendir; **ızgara boyutu, %10–50 penceresi, gürültü 0,01 (grad-cam 1.5.4 varsayılanı; ROAD makalesi σ=0,1), adım sayısı, ≥5 tekrar proje tercihidir**. "Yalnız etiket=1" K1 kohort tanımıdır, literatür gerekçesi yoktur. |
+| A7 lokalizasyon | `thresholds` sabit `{0,25; 0,50; 0,75}` (`config.py` başka listeyi reddeder); `mIoU_3`, `mIoU@0,50` ve Dice (`2·IoU/(1+IoU)`) betimseldir, hiçbir kapıya girmez; CAM eşiği seçen alan yoktur. | Aynı üç eşik kümesi S13 (Kulkarni vd.) ile uyumludur; CheXlocalize eşiği Otsu/doğrulamada seçer, bu yüzden **yayımlanmış CheXlocalize mIoU değerleriyle sayısal kıyas yapılmaz**. mIoU/Dice "açıklama doğruluğu" değildir; Dice/IoU eşitliği maske düzeyindedir, ortalama sıralaması farklı olabilir. |
+| B1 ayrışma | `xai/cams.py`: `relu(raw)` G0 ve HiResCAM arasında görüntü başına Pearson r; kontrast yoksa (`ptp ≤ 1e-6·max(1,max|m|)`) `NaN` (0 değil); `r ≥ 1−1e-6` "özdeş"; `f = n_farklı/n_tanımlı`, tek yönlü Clopper–Pearson alt sınırı; `f_lower > 0` ise "uygulanabilir". OOF pilotu `divergence.csv` ve özet yazar. | Eşikler (`1e-6`, ReLU ön işleme, "f_lower > 0") **proje mühendisliğidir**, yayımlanmış sayısal ölçüt değildir (yalnız incelenen iki kaynakta bulunmadı). `f_lower > 0`, k > 0 olduğunda her zaman geçer: "en az bir farklı görüntü var" demektir, anlamlı bir fark oranı eşiği değildir. `n_tanımlı = 0` → `f = null`, `f_lower = 0`, "uygulanamaz". |
+| B4 ham harita | OOF ve final runner görüntü başına imzalı, ReLU öncesi ham CAM'i `.npz` olarak yazar (`raw|<yöntem>` anahtarları, float32); atomik yazım ve `.sha256` eşliği; indeks CSV'leri. | Ham ara sonuç saklama Sandve vd. (2013) Kural 5/7 ile uyumludur; şema, dtype, atomik yazım proje mühendisliğidir. float16 reddedilmiştir; ">65504 → NaN" yerine doğru ifade: ≥65520 `inf`, NaN ancak sonraki `inf` işleminde oluşur. |
+| #9 maliyet | `cost_total = Σ_fold gözlenen_eğitim_görüntüsü × 3 × F_fwd`, `F_fwd = 2 × MAC` (aday başına bir kez, değerlendirme çözünürlüğünde); görüntü sayısı mikro-batch başına `PTXClassifier`'da sayılır; `run_meta.json` `forward_flops`, `batch_size` ve `cost_total` taşır; `select` bu değeri eşitlik bozucu olarak kullanır (duvar saati sıralamaya girmez). `python -m ptx3.cost` süre/throughput/tepe bellek ölçüm aracıdır (`cli.py`'ye bağlı değil, çalıştırılmadı). Eğitim kaydı `train_seconds` ve CUDA'da `peak_memory_bytes` (`max_memory_allocated`) yazar. | `cost_total` **model-FLOPs vekilidir**: yalnız eğitim ileri/geri model FLOPs'u, birinci mertebe tahmin (Kaplan vd. 6ND türetimi Transformer içindir); validation, veri yükleme ve optimizer güncellemesi hariç. `FLOPs = 2×MAC` bu projede kullanılan konvansiyondur, evrensel standart değildir. `ptflops` 0.7.3 `pytorch` arka ucu yalnız conv/linear değil BN/ReLU/pool/upsample de sayar (D01/D10'da `aten`'e göre %1,2/%1,07 fark; `FlopCounterMode` ile `2×pytorch` farkı %1,19/%1,06). **`cost.py` docstring'i hâlâ "yalnız conv/linear sayar" der; bu ifade yanlıştır ve düzeltilmemiştir (kod değişikliği bu belgenin kapsamı dışındadır).** `measure_peak_memory` model + dummy girdi dahil reset sonrası toplam pencere tepesini ölçer, artımlı değildir. p90 betimseldir, güven aralığı yoktur; 50'lik blok/IQR ≤ 0,10/60 s proje tercihidir. |
+
+### 4.2 Eğitim günlüğü ve ortam kaydı (kodda var, çalıştırılmadı)
+
+`configs/common.yaml` `train_log` bloğu (`threshold: 0,5`, `every_n_epochs: 1`) eğitim kümesi
+tanı metriklerini `run_meta.json`/`fd_record.json` içine yazar; seçimde, eşikte ve erken
+durdurmada kullanılmaz. FD kaydı ayrıca son checkpoint için kilitli `tau` değerinde tanı
+metriklerini taşır. Ortam kaydı GPU/CPU model, CUDA ve cuDNN sürümünü de içerir.
+
+### 4.2a 3 Aralık 2026 uygulanan denetimler (kod okuması; çalışma sonucu yok)
+
+| Konu | Kodda ne var | Sınır / açık nokta |
+|---|---|---|
+| Kohort denetimi | `data_checks.py`: `preflight_cohort_audit` tek kohort kaydı üretir, `run_cohort_audit` bir spec'ten kohort başına kayıt yazar, `verify_existing_cohort_audit` kaydı **salt okunur** doğrular. Stage-2 CLI: `python -m sharpness_matters.ptx.corrected.data_checks cohort-audit --input <spec> --out <dir>` ve `verify-cohort-audit --cohort <ad> --manifest <dosya>`. `predict`, stage-2'den kohort kurmadan önce `verify_existing_cohort_audit` çağırır; kayıt yoksa/uyuşmazsa kohort açılmaz. | Kayıt adı `<audit_dir>/cohort_audit_<kohort>_<tarih>.json` **geçicidir**: M §17 dosya adı düzeni henüz kapatılmadı. Manifest SHA-256'sı **dosya baytlarından** alınır; ID'lerden sentezlenmez. Kısmi hasta kimliği veya bilinmeyen karşı taraf kapsamı boş kesişimi `doğrulanamadı` yapar; gerçek ortak ID `örtüşme bulundu` olur. |
+| OOF tamamlanma kaydı | `threshold.py` `oof_completion.json` (+ `.sha256`) yazar; `verify_oof_artifacts` kaydı, üç artefaktın baytlarını, kilitli τ'yu ve kimlik/duyarlılık alanlarını doğrular; `verify_tau` τ'yu yeniden denetler. `select.load_run` ve stage-2 baseline `evaluate_kfold` bunu çağırır. | Eksik/kilitsiz/değişmiş kayıt sıralamaya veya baseline değerlendirmesine girmez; onarım yapılmaz. |
+| XAI maliyet kaydı | OOF pilotu ve final tam koşu `xai_cost.json` (+ `.sha256`) yazar: yöntem başına süre ve **pencere toplamı** tepe bellek; `plain_inference` aynı cihaz/float32 referans; `peak_delta_vs_plain_inference` iki ayrı ölçümün farkı (negatif olabilir). Hata veren yöntem `failed` işaretlenir, diğerleri koşar; plain referans hata verirse üst düzey `status: "partial"`, bütün yöntemler başarısızsa `failed`; H kimliği geçmezse H `not_tested`, ortalama maske `not_measured`. Alt küme gerçek manifest dosya SHA-256'sı + seed + `image_id`'den; seçilen sıranın `id_digest`'i ayrı. | Gerçek donanımda **ölçülmedi**. `predict` çıkarım süresi/belleği hâlâ yok. |
+| `p_adjusted` | Stage-2 `analysis.py` her satırda `p_raw`, `p_adjusted`, `correction_applied` (`bh`/`holm`/`none`) yazar; `p_bh` kolonu **yok**. Kapı satırı `p_gate`/`lower_bound`/`decision` taşır ve düzeltme uygulamaz (`none`). | E2 betimselliği ve karar-dışı kip açıklığı (M §15 şeması) sürer; E2'de `p_adjusted` betimsel okunur. |
+| Rastgele-sıra ROAD | `faithfulness.py` `random_order_road` ayrı seri (`random_road_morf/lerf`, `*_full`, `*_curve`, `*_repeats`); `MIN_RANDOM_REPETITIONS = 5`, 5'ten az reddedilir. | Deletion/insertion rastgele-sıra kontrolleri korunur ve bu seriden ayrıdır. ≥5 tekrar **proje tercihidir** (A5). |
+| Eğitim tahmin tanısı | `cv.py` her fold'un en iyi checkpoint'inden `trainpred_<id>_512_ids.csv` (`image_id,label,prob,fold,checkpoint`) ve τ/0,5 eğitim bloklarını `run_meta.json`'a yazar; `fd.py` aynısını `trainpred_fd_<winner>_seed_<s>_512_ids.csv` ve `fd_record.json` ile yapar. Boyut/etiket/checkpoint uyuşmazlığı hata verir; tanı hatası CV kaydını düşürmez (`status: failed`). | Tanı seçime, eşiğe ve erken durdurmaya girmez. FD τ tanısıdır, karar değildir. |
+| Bootstrap ön denetimi | `predict` kohort açmadan `validate_bootstrap_policy(boot_n, boot_seed)` çağırır; geçersiz değer hata verir. `metrics.json` `bootstrap` bloğu `n`, `seed`, `n_used`, birim ve `auroc_unit: "image"` istisnasını taşır. E4'te AUPRC/Brier/eşik oranları hasta-kümeli; tek-model AUROC görüntü düzeyinde. E2 `subset_test` AUROC/AUPRC/Brier + aralıklar ve τ/0,5 hücrelerini taşır. | Bootstrap yaklaşıktır; AUROC'un küme-duyarlı sürümü yoktur (protokol §11.2 istisnası). |
+| Yayın modülü | `report/publication.py` `publish_run`/`publish_report`: kayıtlı E1–E4 artefaktlarından tablo/figür verisi ve `publication_manifest.json` (girdi/çıktı SHA-256'ları); HiResCAM yoksa `not_tested`; kapı p/marj, S, K4, Fig. 6 seçimi, kalibrasyon, E1 kararı, E2 ikinci etiket kapsamı üretmez. | Ayrı CLI komutu **yok**; Python'dan çağrılır. `matplotlib` `pyproject.toml`'de **bildirilmemiştir** (yalnız `figures=True` yolunda import edilir). Gerçek artefaktlarla uçtan uca **koşulmadı**. |
+
+### 4.3 XAI entegrasyonunda açık/doğrulanmamış noktalar
+
+- **Final XAI ayrışma özeti (kod okuması):** `ptx3 xai final` HiResCAM kimlik denetimini
+  (`h_identity: ok|not_tested`) kaydeder ve kimlik geçtiyse kohort başına
+  `<kohort>_divergence.csv` ile `divergence_summary` yazar (kimlik başarısızsa "sınanmadı").
+  `report plan` koşulları iki ayrı kuraldır (kod okuması): **E3 (PTX-498) H** kapıları
+  `h_identity == "ok"` **ve** `cohorts.ptx498.divergence.status == "uygulanabilir"`
+  koşuluna bağlıdır (`uygulanamaz` → `not_applicable`, `sınanmadı`); **E4 (CheXlocalize)
+  H** karşılaştırmaları betimseldir ve yalnız `h_identity == "ok"` ister, E3 ayrışma
+  kararına **bağlanmaz**; kendi CheXlocalize ayrışma statüsü `summary.json`'daki
+  `cohorts.chexlocalize.divergence` alanından yanında raporlanır, geçme/kalma kuralına
+  çevrilmez. E4 H'nin betimsel sunum kuralı **açık karardır** ve bu belgede
+  kapatılmaz. Bu bağlar kuruludur; final runner'ın protokol uygunluğunun ayrı
+  doğrulaması ve gerçek koşu sonucu bu belgede yoktur.
+- **S kapısı (A3) bağlı değil:** `xai/sanity.py` cascading/independent randomizasyonu
+  hiçbir runner çağırmaz; OOF yalnız rastgele-çift SSIM referansını hesaplar. Geçme kuralı
+  (q = 0,95 mı 0,75 mi; sınanmadı/betimsel) **kullanıcı kararıdır**; A1 metni S'yi `max`
+  p-değerine sokarken A3 S'yi p-değersiz ön koşul önerir: bu tutarsızlık kapanana kadar S,
+  `report plan` kapı ailelerinde yer almaz; stage-2 kol kayıtları bu yüzden `conditional_on_s: true` taşır.
+- **Marjlar (A4) boş:** `margins: null`; `report plan` marj eksikse kapalı başarısız olur,
+  sayı uydurmaz. Kol kararı (kapıların kesişimi, `pmax`) stage-2 `arms.csv`/`arms.json` tarafından üretilir, runner'da değil.
+- **Doğrulama durumu:** XAI testleri ve gerçek-ölçek koşusu bu belgede bildirilmez;
+  eşzamanlı entegrasyon bitmeden "tamamlandı" denmez.
+
+### 4.4 Karar bekleyenler (açık kalır; hiçbir varyant kilitlenmedi)
+
+| Madde | Konu | Durum |
+|---|---|---|
+| A3 | Kapı S geçme kuralı (q, kapsam, "sınanmadı" raporu) | Açık |
+| A4 | Kapı B eşiği ve `δ_F`, `ε_F`, `ε_AUPRC`, `δ_L` | Açık (OOF pilotundan sonra) |
+| A6 | K4 köprüsü (payda, FN, eşikler; S13 yalnız precision'ı sıfırlar) | Açık |
+| A8 | CAM→GT geometrisi ve L'nin G0 tensörü | Açık (`center_aligned` taslak) |
+| A9 | Brier ötesi kalibrasyon kapsamı | Açık |
+| A10 | Fig. 6/hata örneği vaka seçim algoritması | Açık |
+| A11 | E1 (H2) karar kuralı | Açık |
+| A12 | E2 ikinci etiket kuralının zorunlu metrik seti | Açık |
+| M §17 | Artefakt/dosya adı düzeni (ör. `cohort_audit_*`, `xai_cost.json`) | Açık; adlar geçici |
+| E4-H | CheXlocalize H karşılaştırmalarının betimsel sunum kuralı | Açık (kod koşulu yalnız `h_identity == "ok"`) |
+
+### 4.5 Maliyet ölçümünde ayrıca açık
+
+Araştırma raporu üç düzeltme önerir ve bunlar **uygulanmamıştır**: (i) `ptflops` için saf MAC
+gerekiyorsa `backend='aten'` kullanmak veya `pytorch` çıktısını karma sayım diye etiketlemek;
+(ii) protokol metnindeki `(1, 3, 512, 512)` girdi şeklini `(1, 1, 512, 512)` yapmak (modeller
+`in_chans=1`; `cv.py` ve `ptx3.cost` CLI'si `(1, img, img)` kullanır, ancak `cost.py`'deki
+`INPUT_SIZE` varsayılanı `(3, 512, 512)`'dir); (iii) 2×`aten` ↔ `FlopCounterMode`
+çapraz kontrolünü ham MAC ile değil FLOPs ile yapmak. Bunlar protokol/kod kararıdır.
