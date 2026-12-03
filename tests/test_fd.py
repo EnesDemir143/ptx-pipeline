@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 
+import pandas as pd
 import pytest
 import yaml
 
@@ -227,6 +228,35 @@ def test_fd_trains_the_plan_and_records_lr_curve_and_checkpoint(tmp_path):
     assert record["ema_updates"] == 0
     assert record["optimizer_steps"] >= 2
     assert record["steps_per_epoch_fd"] == pytest.approx(2.0)
+
+    # P §11.3 cost and M §15.6.2 train log are recorded like the CV fold records.
+    assert record["train_seconds"] >= 0.0
+    assert record["peak_memory_bytes"] is None  # CPU run
+    train_log = record["train_log"]
+    assert train_log["config"] == {"threshold": 0.5, "every_n_epochs": 1}
+    assert [entry["epoch"] for entry in train_log["epochs"]] == [1, 2]
+    for entry in train_log["epochs"]:
+        assert entry["tau"] == 0.5
+        assert entry["n"] == len(dataset) and entry["n_pos"] == 2
+    assert train_log["final"]["tau"] == plan["tau"]
+    assert train_log["final"]["n"] == len(dataset)
+    assert train_log["final"]["threshold_0_5"]["tau"] == 0.5
+
+    # M §15.6.3: the saved final checkpoint also yields the per-image Train record.
+    predictions = train_log["predictions"]
+    assert predictions["file"] == "trainpred_fd_D01_seed_11_64_ids.csv"
+    assert predictions["sha256"] == sha256_file(out_dir / predictions["file"])
+    assert predictions["checkpoint"] == str(checkpoint)
+    frame = pd.read_csv(out_dir / predictions["file"], dtype={"image_id": str})
+    assert list(frame.columns) == [
+        "image_id", "label", "prob", "fold", "checkpoint"
+    ]
+    assert set(frame["image_id"]) == set(dataset.image_ids)
+    assert set(frame["label"]) == {0, 1}
+    assert frame["prob"].between(0.0, 1.0).all()
+    # A single FD model has no fold identity; the CSV keeps the cell empty.
+    assert frame["fold"].isna().all()
+    assert set(frame["checkpoint"]) == {str(checkpoint)}
 
     # The FD run keeps the CV horizon, so the applied curve is its first e_fd values.
     base_lr = float(recipe["optim"]["lr"])

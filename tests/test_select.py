@@ -6,7 +6,9 @@ import json
 from pathlib import Path
 
 import pytest
+import torch
 import yaml
+from torch import nn
 
 from sharpness_matters.ptx.corrected.frozen import sha256_file
 
@@ -20,6 +22,7 @@ from ptx3.config import (
     load_common,
     recipe_sha256,
 )
+from ptx3.cost import forward_flops, training_cost_total
 from ptx3.lock import LockError, lock_file, write_once_json
 from ptx3.select import BASE_CANDIDATES, final, load_run, round1
 
@@ -70,6 +73,95 @@ def _write_manifest(tmp_path: Path) -> Path:
         "image_id,label,fold\nimg-01,1,0\nimg-02,0,1\n", encoding="utf-8"
     )
     return path
+
+
+def _write_locked_bytes(path: Path, data: bytes) -> None:
+    path.write_bytes(data)
+    Path(str(path) + ".sha256").write_text(
+        hashlib.sha256(data).hexdigest() + "\n", encoding="utf-8"
+    )
+
+
+def _write_oof_artifacts(
+    run_path: Path,
+    candidate_id: str,
+    img_size: int,
+    k_folds: int,
+    tau: float = 0.3,
+) -> None:
+    """Create the OOF csv/grid/summary and the write-once completion record.
+
+    Kept hand-built (no 2000-draw bootstrap per candidate) but with the exact file
+    names, hash bindings and locked sidecars that `load_run` verifies.
+    """
+    rows = ["image_id,label,fold,prob"]
+    for fold in range(k_folds):
+        rows.append(f"{candidate_id}-f{fold}-pos,1,{fold},{tau}")
+        rows.append(f"{candidate_id}-f{fold}-neg,0,{fold},{tau - 0.1}")
+    oof_bytes = ("\n".join(rows) + "\n").encode("utf-8")
+    oof_path = run_path / "oof_predictions.csv"
+    oof_path.write_bytes(oof_bytes)
+    oof_digest = hashlib.sha256(oof_bytes).hexdigest()
+
+    grid_bytes = (
+        "threshold,tp,fp,fn,tn,sensitivity,specificity\n"
+        f"{tau - 0.1},{k_folds},{k_folds},0,0,1.0,1.0\n"
+        f"{tau},{k_folds},{k_folds},0,0,1.0,1.0\n"
+    ).encode("utf-8")
+    grid_path = run_path / "tau_threshold_grid.csv"
+    _write_locked_bytes(grid_path, grid_bytes)
+
+    summary = {
+        "stage": "oof",
+        "model_name": candidate_id,
+        "img_size": img_size,
+        "k_folds": k_folds,
+        "tau": tau,
+        "target_sensitivity": 0.95,
+        "tau_selection": {
+            "tau": tau,
+            "oof_csv": "oof_predictions.csv",
+            "oof_sha256": oof_digest,
+        },
+        "tau_grid": {
+            "file": "tau_threshold_grid.csv",
+            "sha256": hashlib.sha256(grid_bytes).hexdigest(),
+        },
+        "tau_trace": {"threshold": tau},
+    }
+    summary_bytes = (
+        json.dumps(summary, indent=2, sort_keys=True) + "\n"
+    ).encode("utf-8")
+    summary_path = run_path / "oof_metrics.json"
+    _write_locked_bytes(summary_path, summary_bytes)
+
+    completion = {
+        "version": 1,
+        "stage": "oof",
+        "model_name": candidate_id,
+        "img_size": img_size,
+        "k_folds": k_folds,
+        "tau": tau,
+        "target_sensitivity": 0.95,
+        "artifacts": {
+            "oof_csv": {
+                "file": "oof_predictions.csv",
+                "sha256": oof_digest,
+            },
+            "tau_grid": {
+                "file": "tau_threshold_grid.csv",
+                "sha256": hashlib.sha256(grid_bytes).hexdigest(),
+            },
+            "oof_metrics": {
+                "file": "oof_metrics.json",
+                "sha256": hashlib.sha256(summary_bytes).hexdigest(),
+            },
+        },
+    }
+    _write_locked_bytes(
+        run_path / "oof_completion.json",
+        (json.dumps(completion, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+    )
 
 
 def _write_fake_run(
@@ -136,6 +228,7 @@ def _write_fake_run(
     }
     record_path = run_path / "cv_record.json"
     record_path.write_text(json.dumps(record), encoding="utf-8")
+    _write_oof_artifacts(run_path, candidate_id, img_size, len(best_epochs), tau)
     meta = {
         "candidate_id": candidate_id,
         "recipe": recipe,
@@ -163,7 +256,7 @@ def _write_fake_run(
         "fold_manifest_path": str(manifest_path.resolve()),
         "cv_record_sha256": sha256_file(record_path),
         "cost": {
-            "rule": "optimizer_steps_x_params",
+            "rule": "train_flops",
             "folds": cost_folds,
             "cost_total": int(cost_total),
         },
@@ -296,6 +389,54 @@ def test_round1_ranking_ties_fall_to_cost_then_order_rank(tmp_path):
     # equal S(h) and equal cost: the pre-registered order decides
     assert ranking.index("D04") < ranking.index("D05")
     assert payload["candidates"]["D03"]["cost_total"] == 1000
+
+
+def test_ranking_uses_training_flops_when_parameter_count_ties(tmp_path):
+    # Same 144 parameters, different spatial work: stride 2 halves the MACs.
+    wider = nn.Conv2d(4, 4, 3, stride=1, bias=False)
+    cheaper = nn.Conv2d(4, 4, 3, stride=2, bias=False)
+    wider_params = sum(parameter.numel() for parameter in wider.parameters())
+    cheaper_params = sum(parameter.numel() for parameter in cheaper.parameters())
+    assert wider_params == cheaper_params == 4 * 4 * 3 * 3
+
+    wider_flops = forward_flops(wider, (4, 16, 16))
+    cheaper_flops = forward_flops(cheaper, (4, 16, 16))
+    assert wider_flops == 2 * (14 * 14 * 4 * 4 * 3 * 3)
+    assert cheaper_flops == 2 * (7 * 7 * 4 * 4 * 3 * 3)
+    assert cheaper_flops < wider_flops
+
+    images = [{"train_images": 6}]
+    wider_cost = training_cost_total(images, wider_flops)
+    cheaper_cost = training_cost_total(images, cheaper_flops)
+    # The old proxy (steps x parameters) cannot separate the two architectures.
+    assert 6 * wider_params == 6 * cheaper_params
+
+    scores = {candidate: 0.5 for candidate in BASE_CANDIDATES}
+    recipes = _recipes()
+    cv_root = tmp_path / "cv"
+    manifest_path = _write_manifest(tmp_path)
+    for candidate_id in BASE_CANDIDATES:
+        cost_total = 5000
+        if candidate_id == "D04":
+            cost_total = wider_cost
+        elif candidate_id == "D05":
+            cost_total = cheaper_cost
+        _write_fake_run(
+            cv_root,
+            candidate_id,
+            scores[candidate_id],
+            cost_total,
+            recipes[candidate_id],
+            manifest_path,
+        )
+    configs_dir = _configs(tmp_path)
+
+    payload = round1(cv_root, configs_dir, tmp_path / "selection")
+    ranking = payload["ranking"]
+
+    # D04 has the lower order_rank; only the FLOP rule can put D05 first.
+    assert ranking.index("D05") < ranking.index("D04")
+    assert payload["candidates"]["D05"]["cost_total"] == float(cheaper_cost)
 
 
 def test_round1_does_not_open_a_duplicate_recipe(tmp_path, monkeypatch):
@@ -759,3 +900,38 @@ def test_final_refuses_a_round1_record_without_candidate_hashes(tmp_path):
     with pytest.raises(RuntimeError, match="cv record hashes"):
         final(cv_root, _configs(tmp_path), None, selection)
     assert not (selection / "fd_plan.json").exists()
+
+
+def test_load_run_requires_the_locked_oof_completion_record(tmp_path):
+    cv_root, _ = _tree(tmp_path, {candidate: 0.5 for candidate in BASE_CANDIDATES})
+    run_path = cv_root / "D01" / "D01_64_logs"
+    (run_path / "oof_completion.json").unlink()
+    Path(str(run_path / "oof_completion.json") + ".sha256").unlink()
+
+    with pytest.raises(RuntimeError, match="completion record is missing"):
+        load_run(cv_root, "D01")
+
+
+def test_load_run_rejects_a_changed_oof_grid(tmp_path):
+    cv_root, _ = _tree(tmp_path, {candidate: 0.5 for candidate in BASE_CANDIDATES})
+    grid_path = cv_root / "D01" / "D01_64_logs" / "tau_threshold_grid.csv"
+    grid_path.write_bytes(grid_path.read_bytes().replace(b"0.3", b"0.31"))
+
+    with pytest.raises(RuntimeError, match="does not match the completion record"):
+        load_run(cv_root, "D01")
+
+
+def test_load_run_rejects_a_completion_record_with_another_tau(tmp_path):
+    cv_root, _ = _tree(tmp_path, {candidate: 0.5 for candidate in BASE_CANDIDATES})
+    run_path = cv_root / "D01" / "D01_64_logs"
+    completion_path = run_path / "oof_completion.json"
+    completion = json.loads(completion_path.read_text(encoding="utf-8"))
+    completion["tau"] = 0.4
+    completion_path.write_text(json.dumps(completion), encoding="utf-8")
+    # Re-lock the edited record: only the cv-record comparison can catch the drift.
+    Path(str(completion_path) + ".sha256").write_text(
+        sha256_file(completion_path) + "\n", encoding="utf-8"
+    )
+
+    with pytest.raises(RuntimeError, match="tau is"):
+        load_run(cv_root, "D01")

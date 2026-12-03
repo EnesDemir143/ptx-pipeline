@@ -59,10 +59,10 @@ from sharpness_matters.ptx.corrected.frozen import sha256_file
 
 from ptx3.config import recipe_sha256
 from ptx3.lock import require_locked, write_once_json
-from ptx3.model.classifier import PTXClassifier
+from ptx3.model.classifier import TRAIN_PREDICTION_COLUMNS, PTXClassifier
 from ptx3.model.ema import fd_decay
 from ptx3.provenance import commit_fields, environment, pipeline_root, stage2_root
-from ptx3.train.cv import init_weights_sha256
+from ptx3.train.cv import init_weights_sha256, write_train_predictions
 
 FD_RECORD_NAME = "fd_record.json"
 FINAL_CHECKPOINT_NAME = "final.ckpt"
@@ -351,9 +351,9 @@ def train_fd(
     if datasets is None:
         from ptx3.data import dev_datasets
 
-        train_ds, _ = dev_datasets(recipe)
+        train_ds, eval_ds = dev_datasets(recipe)
     else:
-        train_ds, _ = datasets
+        train_ds, eval_ds = datasets
 
     pos_weight, n_pos, n_neg = _pos_weight(train_ds)
     n_train = len(train_ds)
@@ -380,12 +380,16 @@ def train_fd(
     pl.seed_everything(seed, workers=True)
 
     cost_folds: List[Dict[str, Any]] = []
+    train_log_epochs: List[Dict[str, Any]] = []
     model = PTXClassifier(
         model_recipe,
         pos_weight=pos_weight,
         pretrained=True,
         schedule_horizon=int(recipe["schedule"]["horizon_epochs"]),
         cost_sink=cost_folds,
+        # M §15.6.2: the same development split built without augmentation.
+        train_eval_dataset=eval_ds,
+        train_log_sink=train_log_epochs,
     )
     fd_init_sha256 = init_weights_sha256(model.net)
     fd_pretrained_tag = model.net.pretrained_tag
@@ -476,6 +480,42 @@ def train_fd(
         )
     cost = cost_folds[0]
 
+    # M §15.6.2: once on the final checkpoint, the locked tau is also reported (the
+    # per-epoch series stayed at 0.5). The same pass yields the per-image Train rows
+    # (M §15.6.3) from the augmentation-free development split. Diagnostic only;
+    # selection never reads either value.
+    blocks, train_prediction_rows = model.diagnose_train(
+        [float(plan["tau"]), 0.5],
+        fold=None,
+        checkpoint=str(checkpoint_path),
+    )
+    train_log_final = dict(blocks[0])
+    train_log_final["threshold_0_5"] = blocks[1]
+    if len(train_prediction_rows) != int(n_train):
+        raise RuntimeError(
+            f"FD train diagnostic returned {len(train_prediction_rows)} rows for "
+            f"{n_train} development images"
+        )
+    if not isinstance(getattr(train_ds, "labels", None), dict):
+        raise RuntimeError(
+            "the development split does not expose image_id -> label; the train "
+            "prediction rows cannot be verified against the training labels"
+        )
+    # Stage 2 normalises the keys with `str(...)`; do the same so an int-keyed
+    # mapping cannot turn this diagnostic into a KeyError after training.
+    labels_by_id = {str(key): int(value) for key, value in train_ds.labels.items()}
+    for row in train_prediction_rows:
+        if row["label"] != labels_by_id[row["image_id"]]:
+            raise RuntimeError(
+                f"FD train label for {row['image_id']} disagrees with the dataset"
+            )
+    predictions_path = out_dir / (
+        f"trainpred_fd_{winner}_seed_{seed}_{img_size}_ids.csv"
+    )
+    predictions_sha256 = write_train_predictions(
+        predictions_path, train_prediction_rows
+    )
+
     record: Dict[str, Any] = {
         "winner": winner,
         "winner_record": plan.get("winner_record"),
@@ -489,6 +529,8 @@ def train_fd(
         "schedule_horizon": int(recipe["schedule"]["horizon_epochs"]),
         "lr_per_epoch": [float(value) for value in lr_per_epoch],
         "optimizer_steps": int(cost["optimizer_steps"]),
+        "train_seconds": float(cost["train_seconds"]),
+        "peak_memory_bytes": cost["peak_memory_bytes"],
         "ema_updates": int(cost["ema_updates"]),
         "ema_decay_used": ema_decay_used,
         "n_train": int(n_train),
@@ -499,6 +541,22 @@ def train_fd(
         "steps_per_epoch_cv": steps_per_epoch_cv,
         "steps_per_epoch_fd": steps_per_epoch_fd,
         "tau": float(plan["tau"]),
+        "train_log": {
+            "config": {
+                "threshold": float(model.train_log_threshold),
+                "every_n_epochs": int(model.train_log_every_n_epochs),
+            },
+            "epochs": train_log_epochs,
+            "final": train_log_final,
+            "predictions": {
+                "file": predictions_path.name,
+                "sha256": predictions_sha256,
+                "columns": list(TRAIN_PREDICTION_COLUMNS),
+                "n_rows": len(train_prediction_rows),
+                "checkpoint": str(checkpoint_path),
+                "source": "the saved final checkpoint on the augmentation-free split",
+            },
+        },
         "checkpoint_path": str(checkpoint_path),
         "checkpoint_sha256": sha256_file(checkpoint_path),
         "recovered_attempts": recovered_attempts,

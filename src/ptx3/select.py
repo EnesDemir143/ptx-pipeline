@@ -14,8 +14,11 @@ A conditional row is not opened when the recipe it would produce is byte-identic
 second sample.
 
 The ranking key is `(-S_h, cost_total, order_rank)` with exact float comparisons only:
-S(h) ties fall to the cheaper run (`sum over folds of optimizer steps x trainable
-parameters`) and then to the pre-registered order. `final` ranks every candidate that
+S(h) ties fall to the cheaper run (total training FLOPs over folds: actual training
+images x 3 x 2 x MACs, with the image count observed per micro-batch and MACs
+counted once per candidate at its evaluation resolution) and then to the
+pre-registered order.
+Wall-clock time is reported in the cost table but never enters the ranking. `final` ranks every candidate that
 was actually trained -- the ten fixed rows plus every row round 1 opened -- and
 refuses to continue when an opened row has no CV record.
 
@@ -59,6 +62,10 @@ from sharpness_matters.ptx.corrected.cv_record import (
     run_dir,
 )
 from sharpness_matters.ptx.corrected.frozen import sha256_file
+from sharpness_matters.ptx.corrected.threshold import (
+    OOF_COMPLETION_NAME,
+    verify_oof_artifacts,
+)
 
 from ptx3.config import (
     BASE_CANDIDATE_IDS,
@@ -262,6 +269,27 @@ def _check_manifest_binding(
     return recorded
 
 
+def _check_oof_artifacts(
+    candidate_id: str, record: Dict[str, Any], record_path: Path
+) -> Dict[str, Any]:
+    """Refuse to rank a run whose OOF artifacts are incomplete or changed.
+
+    The trainer publishes the OOF csv, the τ grid, the OOF summary and, last, a
+    locked `oof_completion.json` that binds the three SHA-256 values and the locked
+    τ. `verify_oof_artifacts` re-checks that record and the artifact bytes, so a
+    truncated write (no completion record), a missing/locked-out artifact, or a
+    changed τ cannot reach a ranking. Read-only; nothing is repaired here.
+    """
+    try:
+        return verify_oof_artifacts(record, directory=record_path.parent)
+    except RuntimeError as error:
+        raise RuntimeError(
+            f"{candidate_id}: OOF artifacts under {record_path.parent} are not "
+            f"usable ({OOF_COMPLETION_NAME} is the write-once completion record): "
+            f"{error}"
+        ) from error
+
+
 def _check_pretrained_start(
     candidate_id: str, meta: Dict[str, Any]
 ) -> Tuple[str, str]:
@@ -357,6 +385,9 @@ def load_run(cv_root: Any, candidate_id: str) -> Dict[str, Any]:
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     record_sha256 = _check_record_binding(candidate_id, record, meta, record_path)
     manifest_sha256 = _check_manifest_binding(candidate_id, record, meta)
+    # Pre-selection gate: the OOF csv/grid/summary completion record and its hashes
+    # must verify before the run's S(h)/tau can influence a ranking or FD plan.
+    _check_oof_artifacts(candidate_id, record, record_path)
     return {
         "candidate_id": candidate_id,
         "record": record,
@@ -369,7 +400,11 @@ def load_run(cv_root: Any, candidate_id: str) -> Dict[str, Any]:
 
 
 def ranking_key(run: Dict[str, Any]) -> Tuple[float, float, int]:
-    """`(-S_h, cost_total, order_rank)`; exact floats, no rounding (protokol §8.4.3)."""
+    """`(-S_h, cost_total, order_rank)`; exact floats, no rounding (protokol §8.4.3).
+
+    ``cost_total`` is the total training FLOPs recorded by the CV run (never
+    wall-clock, never the parameter count); equal keys fall to ``order_rank``.
+    """
     return (
         -float(run["record"]["S_h"]),
         float(run["run_meta"]["cost"]["cost_total"]),

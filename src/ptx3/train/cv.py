@@ -1,13 +1,21 @@
 """Aşama 3a candidate cross-validation on top of stage 2's k-fold trainer (§5).
 
-`run_candidate_cv` adds nothing to the training loop: fold membership, best-epoch
+`run_candidate_cv` does not change the training loop: fold membership, best-epoch
 selection, OOF probabilities, `tau` and the checkpoint hashes all come from
 `sharpness_matters.ptx.train.train_kfold.train_with_kfold` and its `cv_record`. What
 this module adds is (a) the preconditions the protocol puts in front of a CV run, (b)
 the recipe -> `PTXClassifier` factory, (c) the cost accounting used to break S(h) ties
-(`optimizer steps x trainable parameters`, summed over folds) and (d) the immutable
+(total training FLOPs: `sum_f train_images_f * 3 * F_fwd`; `train_images_f` is the
+number of images the fold's training loop actually consumed -- counted per
+micro-batch in `PTXClassifier`, so a partial tail batch or an incomplete
+gradient-accumulation window is not rounded up -- and `F_fwd = 2 * MACs` of the
+candidate's full model, counted once per candidate), (d) the immutable
 `run_meta.json` that binds the record to the recipe, the locked common settings and
-both git checkouts.
+both git checkouts, and (e) the M §15.6 diagnostic record: per-image train
+predictions from every fold's restored best checkpoint on the augmentation-free
+split (`trainpred_*_ids.csv`), the best-checkpoint train metric blocks at 0.5 and
+the locked OOF τ, and the hashed pooled-OOF summary (`oof_predictions.csv`,
+`oof_metrics.json`).
 
 The run metadata also binds the *bytes* of the produced `cv_record.json`
 (`cv_record_sha256`) and the frozen fold manifest (`fold_manifest_sha256`,
@@ -23,11 +31,15 @@ Preconditions (protokol §7.1, §13.1):
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+import os
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import pandas as pd
 from pytorch_lightning.loggers import CSVLogger
 
 from sharpness_matters.config.load_config import cfg
@@ -38,16 +50,148 @@ from sharpness_matters.ptx.corrected.cv_record import (
 )
 from sharpness_matters.ptx.corrected.frozen import manifest_dir, sha256_file
 from sharpness_matters.ptx.corrected.make_fold_manifest import FOLD_MANIFEST_NAME
+from sharpness_matters.ptx.corrected.threshold import verify_oof_artifacts
 from sharpness_matters.ptx.train.train_kfold import train_with_kfold
 
 from ptx3.config import compose_recipe, load_candidate, load_common, recipe_sha256
-from ptx3.lock import require_locked, write_once_json
-from ptx3.model.classifier import PTXClassifier
+from ptx3.cost import forward_macs, training_cost_total
+from ptx3.lock import publish_staged, require_locked, write_once_json
+from ptx3.model.classifier import (
+    TRAIN_PREDICTION_COLUMNS,
+    PTXClassifier,
+    classification_metric_blocks,
+    train_prediction_rows,
+)
 from ptx3.model.heads import InferenceNet
 from ptx3.predict import EXPOSURE_LOG_NAME
 from ptx3.provenance import commit_fields, environment, pipeline_root, stage2_root
 
 RUN_META_NAME = "run_meta.json"
+TRAIN_PREDICTIONS_NAME = "trainpred_{run_id}_{img_size}_ids.csv"
+OOF_PREDICTIONS_NAME = "oof_predictions.csv"
+OOF_METRICS_NAME = "oof_metrics.json"
+
+# M §15.6.3: the locked-τ and 0.5 blocks share one cell set.
+THRESHOLD_CELLS: Tuple[str, ...] = (
+    "tp",
+    "fp",
+    "fn",
+    "tn",
+    "sensitivity",
+    "sensitivity_ci",
+    "specificity",
+    "specificity_ci",
+    "ppv",
+    "ppv_ci",
+    "npv",
+    "npv_ci",
+    "acc",
+    "f1",
+    "mcc",
+    "balanced_acc",
+)
+
+
+def write_train_predictions(path: Path, rows: List[Dict[str, Any]]) -> str:
+    """Write the per-image train CSV atomically and lock it; return its SHA-256.
+
+    Rows keep the locked column order ``image_id,label,prob,fold,checkpoint`` and are
+    never rewritten: the published file is a primary record (M §15.6.3), so it goes
+    through the same staged-publish lock as the other write-once artefacts.
+    """
+    frame = pd.DataFrame(rows, columns=list(TRAIN_PREDICTION_COLUMNS))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as handle:
+            # `nan` (not an empty cell) keeps a diverged probability explicit; the
+            # missing FD fold identity is also an actual NaN, never a made-up index.
+            frame.to_csv(handle, index=False, na_rep="nan")
+            handle.flush()
+            os.fsync(handle.fileno())
+        return publish_staged(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _oof_diagnostics(run_path: Path, record: Dict[str, Any]) -> Dict[str, Any]:
+    """Bind the OOF predictions and the locked-τ summary written by stage 2.
+
+    The trainer writes ``oof_predictions.csv`` and ``oof_metrics.json`` from the same
+    OOF frame. This re-reads both, proves the summary's τ is the record's locked τ,
+    and proves every development image appears exactly once with the fold count the
+    record reports, so the run metadata cannot claim diagnostics from another frame.
+    """
+    metrics_path = run_path / OOF_METRICS_NAME
+    predictions_path = run_path / OOF_PREDICTIONS_NAME
+    # Stage 2 owns the hash-verified OOF CSV/grid/summary/completion contract; this
+    # reuses its verifier instead of parsing a second, drifting schema.
+    completion = verify_oof_artifacts(record, directory=run_path)
+    artifacts = completion["artifacts"]
+    payload = json.loads(metrics_path.read_text(encoding="utf-8"))
+    tau = float(record["tau"])
+    if float(payload.get("tau")) != tau:
+        raise RuntimeError(
+            f"{metrics_path}: summary tau {payload.get('tau')!r} differs from the "
+            f"locked CV tau {tau}"
+        )
+    oof = pd.read_csv(predictions_path, dtype={"image_id": str})
+    expected_columns = ["image_id", "label", "fold", "prob"]
+    if list(oof.columns) != expected_columns:
+        raise RuntimeError(
+            f"{predictions_path}: columns {list(oof.columns)} differ from "
+            f"{expected_columns}"
+        )
+    if len(oof) != sum(int(entry["n_val"]) for entry in record["folds"]):
+        raise RuntimeError(
+            f"{predictions_path}: {len(oof)} rows do not cover the "
+            f"{sum(int(entry['n_val']) for entry in record['folds'])} fold-validation "
+            "images the record reports"
+        )
+    if bool(oof["image_id"].duplicated().any()):
+        raise RuntimeError(
+            f"{predictions_path}: an image_id appears more than once in the OOF frame"
+        )
+    standard = payload.get("threshold_0_5") or {}
+    n = int(payload.get("n", len(oof)))
+    n_pos = int(payload.get("n_pos", int((oof["label"] == 1).sum())))
+    return {
+        "tau": tau,
+        "target_sensitivity": payload.get("target_sensitivity"),
+        "threshold_selection_rule": payload.get("threshold_selection_rule"),
+        "n": n,
+        "n_pos": n_pos,
+        "n_neg": int(payload.get("n_neg", n - n_pos)),
+        "prevalence": payload.get("prevalence"),
+        "auc": payload.get("auc"),
+        "auroc_ci": payload.get("auroc_ci"),
+        "auprc": payload.get("auprc"),
+        "auprc_ci": payload.get("auprc_ci"),
+        "brier": payload.get("brier"),
+        "brier_reference": payload.get("brier_reference"),
+        "threshold_locked_tau": {
+            key: payload.get(key) for key in THRESHOLD_CELLS
+        },
+        "threshold_0_5": {key: standard.get(key) for key in THRESHOLD_CELLS},
+        "predictions": {
+            "file": OOF_PREDICTIONS_NAME,
+            "sha256": artifacts["oof_csv"]["sha256"],
+            "n_rows": len(oof),
+        },
+        "metrics": {
+            "file": OOF_METRICS_NAME,
+            "sha256": artifacts["oof_metrics"]["sha256"],
+            "tau": tau,
+            "tau_selection": payload.get("tau_selection"),
+        },
+    }
+
 
 _INIT_HASH_DOMAIN = b"ptx3.init_weights.v1\0"
 
@@ -95,6 +239,8 @@ def _build_meta(
     built: List[PTXClassifier],
     init_sha: str,
     cost_folds: List[Dict[str, Any]],
+    forward_flops: int,
+    batch_size: int,
     record: Dict[str, Any],
     device: Optional[str],
     record_path: Path,
@@ -121,12 +267,11 @@ def _build_meta(
         entry["fold"] = int(fold["fold"])
         entry["best_epoch"] = int(fold["best_epoch"])
         entry["stopped_epoch"] = int(fold["stopped_epoch"])
+        # Actual images processed (per micro-batch), not steps x nominal batch.
+        entry["train_images"] = int(cost["train_images"])
         merged_folds.append(entry)
 
-    cost_total = sum(
-        int(entry["optimizer_steps"]) * int(entry["n_trainable_params"])
-        for entry in merged_folds
-    )
+    cost_total = training_cost_total(merged_folds, forward_flops)
     meta: Dict[str, Any] = {
         "candidate_id": candidate_id,
         "recipe": recipe,
@@ -142,6 +287,8 @@ def _build_meta(
         "cost": {
             "rule": recipe["cost_rule"],
             "folds": merged_folds,
+            "forward_flops": int(forward_flops),
+            "batch_size": int(batch_size),
             "cost_total": int(cost_total),
         },
         "env": environment(device),
@@ -288,21 +435,40 @@ def run_candidate_cv(
 
         cost_folds: List[Dict[str, Any]] = []
         built: List[PTXClassifier] = []
+        # Counted once per candidate, never per fold: MACs are a property of the
+        # architecture at the recipe's resolution, not of the fold's weights.
+        candidate_forward_flops: Optional[int] = None
+        # Images per optimizer step: micro-batch times gradient accumulation.
+        optimizer_batch = int(recipe["train"]["batch_size"]) * int(
+            recipe["train"]["accumulate_grad_batches"]
+        )
         init_hashes: List[str] = []
+        train_log_folds: List[Dict[str, Any]] = []
 
         def factory(
             pos_weight: float, lr: float, img_size: int, model_name: str
         ) -> PTXClassifier:
             # `lr`/`model_name` come from stage 2's factory protocol; the recipe owns
             # the learning rate and `pos_weight` is per fold.
+            fold_log: List[Dict[str, Any]] = []
+            fold_index = len(built)
             model = PTXClassifier(
                 recipe, pos_weight=float(pos_weight), pretrained=True,
                 cost_sink=cost_folds,
+                # M §15.6.2: the fold's train indices on the augmentation-free split.
+                train_eval_dataset=eval_ds,
+                train_log_sink=fold_log,
             )
+            train_log_folds.append({"fold": fold_index, "epochs": fold_log})
             # Captured here, before stage 2 trains the fold: the backbone must still
             # be the pretrained ImageNet body that FD has to reproduce. A later fold
             # that starts differently aborts before it trains, so no cv_record is
             # written for a run whose folds disagrees on the shared start.
+            nonlocal candidate_forward_flops
+            if candidate_forward_flops is None:
+                candidate_forward_flops = 2 * forward_macs(
+                    model.net, (1, img_size, img_size)
+                )
             fold_init_sha = init_weights_sha256(model.net)
             if init_hashes and fold_init_sha != init_hashes[0]:
                 raise RuntimeError(
@@ -313,6 +479,37 @@ def run_candidate_cv(
             init_hashes.append(fold_init_sha)
             built.append(model)
             return model
+
+        # Ticket 12A / stage-2 public hook: once per fold, stage 2 hands over the
+        # restored best checkpoint and that fold's exact `train_idx`. The raw
+        # predictions are threshold-free; the locked-τ blocks are derived after all
+        # folds have determined the pooled OOF τ.
+        fold_diagnostics: Dict[int, Dict[str, Any]] = {}
+
+        def fold_diagnostic(payload: Dict[str, Any]) -> None:
+            fold = int(payload["fold"])
+            if fold in fold_diagnostics:
+                raise RuntimeError(
+                    f"{candidate_id}: fold {fold} diagnostic was called twice"
+                )
+            if payload["eval_dataset"] is not eval_ds:
+                raise RuntimeError(
+                    f"{candidate_id} fold {fold}: the trainer's evaluation dataset is "
+                    "not the augmentation-free instance the factory was given"
+                )
+            ids, labels, probs = payload["model"].collect_train_predictions(
+                payload["train_idx"]
+            )
+            # The hook contract hands over an eval-mode module; leave it that way
+            # even though the collector already restores the mode it observed.
+            payload["model"].eval()
+            fold_diagnostics[fold] = {
+                "ids": ids,
+                "labels": labels,
+                "probs": probs,
+                "checkpoint_path": str(payload["checkpoint_path"]),
+                "checkpoint_sha256": str(payload["checkpoint_sha256"]),
+            }
 
         trainer_kwargs: Dict[str, Any] = {
             "accelerator": accelerator,
@@ -343,6 +540,7 @@ def run_candidate_cv(
             fold_manifest_path=manifest_path,
             model_factory=factory,
             trainer_kwargs=trainer_kwargs,
+            fold_diagnostic=fold_diagnostic,
         )
 
         if len(cost_folds) != int(record["k_folds"]) or len(built) != len(cost_folds):
@@ -355,6 +553,11 @@ def run_candidate_cv(
             raise RuntimeError(
                 f"{candidate_id}: captured {len(init_hashes)} init-weights hash(es) "
                 f"for {len(built)} fold model(s); the pretrained start was not recorded"
+            )
+        if any(int(entry["train_images"]) < 1 for entry in cost_folds):
+            raise RuntimeError(
+                f"{candidate_id}: a fold reported no training image; the cost "
+                "accounting did not observe the training loop"
             )
 
         if not record_path.is_file():
@@ -372,6 +575,132 @@ def run_candidate_cv(
         )
         record = written
 
+        # M §15.6.2/§15.6.3: stage 2's `fold_diagnostic` hook captured each restored
+        # best checkpoint's threshold-free train predictions on the fold-train split.
+        # The locked-τ blocks are derived here, now that the pooled OOF τ is known.
+        oof_diagnostics = _oof_diagnostics(run_path, record)
+        folds_by_index = {int(entry["fold"]): entry for entry in record["folds"]}
+        if not train_log_folds:
+            raise RuntimeError(
+                f"{candidate_id}: no train-log fold was created; the diagnostic hook "
+                "never observed the factory"
+            )
+        if set(fold_diagnostics) != set(folds_by_index):
+            raise RuntimeError(
+                f"{candidate_id}: diagnostic folds {sorted(fold_diagnostics)} do not "
+                f"match the CV record folds {sorted(folds_by_index)}"
+            )
+        oof_frame = pd.read_csv(
+            run_path / OOF_PREDICTIONS_NAME, dtype={"image_id": str}
+        )
+        fold_of = {
+            str(image_id): int(fold)
+            for image_id, fold in zip(oof_frame["image_id"], oof_frame["fold"])
+        }
+        label_of = {
+            str(image_id): int(label)
+            for image_id, label in zip(oof_frame["image_id"], oof_frame["label"])
+        }
+        # A diagnostic-only failure must not strand a completed CV record: stage 2
+        # has already written `cv_record.json`, and the precondition refuses a rerun.
+        # The OOF binding above stays fatal (it guards the locked τ), but every train
+        # diagnostic step below degrades to an explicit `failed` status in run_meta.
+        predictions_meta: Dict[str, Any]
+        all_train_rows: List[Dict[str, Any]] = []
+        try:
+            for fold_index in sorted(folds_by_index):
+                diagnostic = fold_diagnostics[fold_index]
+                fold_record = folds_by_index[fold_index]
+                checkpoint_path = str(fold_record["checkpoint_path"])
+                if (
+                    diagnostic["checkpoint_path"] != checkpoint_path
+                    or diagnostic["checkpoint_sha256"] != str(fold_record["sha256"])
+                ):
+                    raise RuntimeError(
+                        f"{candidate_id} fold {fold_index}: the diagnostic checkpoint "
+                        "does not match the CV record's restored best checkpoint"
+                    )
+                ids = diagnostic["ids"]
+                labels = diagnostic["labels"]
+                probs = diagnostic["probs"]
+                expected = {
+                    image_id
+                    for image_id, fold in fold_of.items()
+                    if fold != fold_index
+                }
+                returned = {str(image_id) for image_id in ids}
+                if returned != expected or len(ids) != len(expected):
+                    raise RuntimeError(
+                        f"{candidate_id} fold {fold_index}: train diagnostic covers "
+                        f"{len(returned)} images, expected the {len(expected)} "
+                        "fold-train members exactly once"
+                    )
+                if len(ids) != int(fold_record["n_train"]):
+                    raise RuntimeError(
+                        f"{candidate_id} fold {fold_index}: {len(ids)} train rows for "
+                        f"n_train={fold_record['n_train']}"
+                    )
+                for image_id, label in zip(ids, labels):
+                    if int(label) != label_of[str(image_id)]:
+                        raise RuntimeError(
+                            f"{candidate_id} fold {fold_index}: train label for "
+                            f"{image_id} disagrees with the OOF frame"
+                        )
+                blocks = classification_metric_blocks(
+                    labels, probs, [float(record["tau"]), 0.5]
+                )
+                all_train_rows.extend(
+                    train_prediction_rows(
+                        ids,
+                        labels,
+                        probs,
+                        fold=fold_index,
+                        checkpoint=checkpoint_path,
+                    )
+                )
+                train_log_folds[fold_index]["best"] = {
+                    "fold": fold_index,
+                    "checkpoint_path": checkpoint_path,
+                    "checkpoint_sha256": str(fold_record["sha256"]),
+                    "best_epoch": int(fold_record["best_epoch"]),
+                    "tau": float(record["tau"]),
+                    **blocks[0],
+                    "threshold_0_5": blocks[1],
+                }
+            if len(all_train_rows) != sum(
+                int(entry["n_train"]) for entry in record["folds"]
+            ):
+                raise RuntimeError(
+                    f"{candidate_id}: {len(all_train_rows)} train prediction rows "
+                    "do not cover every fold's train split"
+                )
+            predictions_path = run_path / TRAIN_PREDICTIONS_NAME.format(
+                run_id=candidate_id, img_size=img_size
+            )
+            predictions_sha256 = write_train_predictions(
+                predictions_path, all_train_rows
+            )
+            predictions_meta = {
+                "status": "ok",
+                "file": predictions_path.name,
+                "sha256": predictions_sha256,
+                "columns": list(TRAIN_PREDICTION_COLUMNS),
+                "n_rows": len(all_train_rows),
+                "source": (
+                    "each fold's restored best val/loss checkpoint on that fold's "
+                    "augmentation-free train split"
+                ),
+            }
+        except Exception as error:  # diagnostic only; never strand the CV record
+            for fold_entry in train_log_folds:
+                fold_entry.pop("best", None)
+            predictions_meta = {
+                "status": "failed",
+                "error": f"{type(error).__name__}: {error}",
+                "file": None,
+                "sha256": None,
+            }
+
         meta = _build_meta(
             candidate_id,
             recipe,
@@ -380,11 +709,21 @@ def run_candidate_cv(
             built,
             init_hashes[0],
             cost_folds,
+            int(candidate_forward_flops),
+            optimizer_batch,
             record,
             str(built[0].device) if built else None,
             record_path,
             manifest_path,
         )
+        meta["train_log"] = {
+            "config": copy.deepcopy(
+                recipe.get("train_log", {"threshold": 0.5, "every_n_epochs": 1})
+            ),
+            "folds": train_log_folds,
+            "predictions": predictions_meta,
+        }
+        meta["oof_diagnostics"] = oof_diagnostics
         meta_path = run_path / RUN_META_NAME
         write_once_json(meta_path, meta)
     finally:
