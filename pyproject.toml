@@ -34,7 +34,7 @@ where = ["src"]
 
 [tool.uv.sources]
 # Editable is required: frozen.manifest_dir() resolves manifests relative to the source tree.
-sharpness-matters = { path = "../../ref-source-code/sharpness-matters", editable = true }
+sharpness-matters = { path = "../sharpness-matters-stage2", editable = true }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

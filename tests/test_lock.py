@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from ptx3.lock import LockError, lock_file, require_locked, write_once_json
+from ptx3.lock import LockError, lock_file, publish_staged, require_locked, write_once_json
 from sharpness_matters.ptx.corrected.frozen import sha256_file
 
 
@@ -140,3 +140,53 @@ def test_write_once_json_refuses_an_empty_lock_file(tmp_path):
 
     with pytest.raises(LockError, match="empty"):
         write_once_json(path, {"seed": 11})
+
+
+def test_publish_staged_rejects_a_different_payload_without_touching_the_published_file(
+    tmp_path,
+):
+    target = tmp_path / "map.npz"
+    first = tmp_path / ".first.tmp"
+    first.write_bytes(b"payload-one")
+    digest = publish_staged(first, target)
+    assert (tmp_path / "map.npz.sha256").read_text(encoding="utf-8").strip() == digest
+
+    second = tmp_path / ".second.tmp"
+    second.write_bytes(b"payload-two")
+    with pytest.raises(LockError, match="left unchanged"):
+        publish_staged(second, target)
+    assert target.read_bytes() == b"payload-one"
+    assert require_locked(target) == digest
+    assert not second.exists()
+
+    same = tmp_path / ".same.tmp"
+    same.write_bytes(b"payload-one")
+    assert publish_staged(same, target) == digest
+    assert not same.exists()
+
+
+def test_publish_staged_serialises_concurrent_writers(tmp_path):
+    import threading
+
+    target = tmp_path / "map.npz"
+    outcomes = []
+    barrier = threading.Barrier(8)
+
+    def _writer(index):
+        staged = tmp_path / ".w{}.tmp".format(index)
+        staged.write_bytes("payload-{}".format(index).encode())
+        barrier.wait()
+        try:
+            outcomes.append(publish_staged(staged, target))
+        except LockError:
+            outcomes.append(None)
+
+    threads = [threading.Thread(target=_writer, args=(i,)) for i in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert sum(value is not None for value in outcomes) == 1
+    # exactly one payload won and its sidecar matches the file on disk
+    assert require_locked(target) == sha256_file(target)

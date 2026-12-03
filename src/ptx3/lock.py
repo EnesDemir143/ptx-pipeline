@@ -55,6 +55,40 @@ def lock_file(path: Union[str, Path]) -> str:
     return digest
 
 
+def publish_staged(staged: Union[str, Path], path: Union[str, Path]) -> str:
+    """Move a fully written ``staged`` file onto ``path`` and lock it, never clobbering.
+
+    The staged digest is compared with an already recorded ``<path>.sha256`` *before*
+    ``os.replace``: a different payload for a locked destination raises ``LockError``
+    and leaves the published file and its sidecar untouched (the staged file is
+    removed); an identical payload keeps the published file.
+    """
+    import fcntl
+    import os
+
+    staged = Path(staged)
+    path = Path(path)
+    digest = sha256_file(staged)
+    # An exclusive per-target flock serialises the read-sidecar / replace / write-sidecar
+    # sequence, so two concurrent writers cannot both see "no sidecar" and overwrite
+    # each other. The lock file is a permanent sibling; it is never deleted (deleting
+    # it would reopen the race).
+    with open(str(path) + ".publish-lock", "a") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        recorded = _recorded_digest(_hash_path(path))
+        if recorded is not None and recorded != digest:
+            staged.unlink()
+            raise LockError(
+                f"{path}: locked hash {recorded} does not match the new payload "
+                f"({digest}); the published artefact was left unchanged"
+            )
+        if recorded is not None and path.is_file():
+            staged.unlink()
+            return lock_file(path)
+        os.replace(staged, path)
+        return lock_file(path)
+
+
 def require_locked(path: Union[str, Path]) -> str:
     """Return the locked digest; `LockError` when unlocked or changed since."""
     path = Path(path)

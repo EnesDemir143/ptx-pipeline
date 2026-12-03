@@ -73,8 +73,36 @@ def git_commit(path: Any) -> Tuple[Optional[str], bool]:
     return sha, bool(status)
 
 
+def _cpu_model() -> Optional[str]:
+    """The CPU model name from `/proc/cpuinfo`, else `platform.processor()`/None."""
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                key, separator, value = line.partition(":")
+                if separator and key.strip().lower() == "model name":
+                    name = value.strip()
+                    if name:
+                        return name
+    except OSError:
+        pass
+    import platform
+
+    name = platform.processor()
+    return name.strip() if name and name.strip() else None
+
+
+def _gpu_name(torch: Any) -> Optional[str]:
+    """Name of device 0 when CUDA is usable; `None` otherwise (CPU-only runs)."""
+    try:
+        if torch.cuda.is_available():
+            return str(torch.cuda.get_device_name(0))
+    except (AssertionError, RuntimeError):
+        pass
+    return None
+
+
 def environment(device: Optional[str] = None) -> Dict[str, Any]:
-    """Versions and device of the interpreter that produced a record."""
+    """Versions, device and hardware of the interpreter that produced a record."""
     import platform
 
     import pytorch_lightning
@@ -84,12 +112,17 @@ def environment(device: Optional[str] = None) -> Dict[str, Any]:
     resolved = device
     if resolved is None:
         resolved = "cuda" if torch.cuda.is_available() else "cpu"
+    cudnn = torch.backends.cudnn.version()
     return {
         "python": platform.python_version(),
         "torch": str(torch.__version__),
         "timm": str(timm.__version__),
         "lightning": str(pytorch_lightning.__version__),
         "device": str(resolved),
+        "gpu_name": _gpu_name(torch),
+        "cuda_version": str(torch.version.cuda) if torch.version.cuda else None,
+        "cudnn_version": str(cudnn) if cudnn is not None else None,
+        "cpu_model": _cpu_model(),
     }
 
 

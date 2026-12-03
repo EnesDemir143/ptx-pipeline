@@ -38,6 +38,9 @@ _COMMON_SCHEMA: Dict[str, Any] = {
         "min_delta": None,
         "target_sensitivity": None,
     },
+    # M §15.6.2/§16 #8: train-set diagnostics logged to the run record. Missing block
+    # falls back to these same values so pre-train_log configs keep loading.
+    "train_log": {"threshold": None, "every_n_epochs": None},
     "optim": {
         "name": None,
         "lr": None,
@@ -113,12 +116,10 @@ _FD_SEEDS_SCHEMA: Dict[str, Any] = {"status": None, "seeds": None}
 _XAI_PENDING_PATHS: Tuple[str, ...] = (
     "selected.l_option",
     "selected.geometry",
-    "selected.cam_threshold",
     "margins.delta_F",
     "margins.eps_F",
     "margins.eps_AUPRC",
     "margins.delta_L",
-    "divergence_min_fraction",
     "area_tertiles",
 )
 
@@ -138,7 +139,6 @@ _XAI_SCHEMA: Dict[str, Any] = {
     "selected": {
         "l_option": None,
         "geometry": None,
-        "cam_threshold": None,
     },
     "margins": {
         "delta_F": None,
@@ -146,7 +146,6 @@ _XAI_SCHEMA: Dict[str, Any] = {
         "eps_AUPRC": None,
         "delta_L": None,
     },
-    "divergence_min_fraction": None,
     "area_tertiles": None,
 }
 
@@ -155,14 +154,16 @@ _XAI_NULLABLE: Tuple[str, ...] = (
     "margins",
     "selected.l_option",
     "selected.geometry",
-    "selected.cam_threshold",
     "margins.delta_F",
     "margins.eps_F",
     "margins.eps_AUPRC",
     "margins.delta_L",
-    "divergence_min_fraction",
     "area_tertiles",
 )
+
+#: Fixed CAM binarisation thresholds (protocol A7). No dataset or OOF round selects or
+#: optimises a threshold; `mIoU_3` averages these three and `mIoU@0.50` is its own row.
+FIXED_CAM_THRESHOLDS: Tuple[float, ...] = (0.25, 0.5, 0.75)
 
 _BACKBONES: Tuple[str, ...] = ("densenet121", "efficientnet_b3")
 _LOSSES: Tuple[str, ...] = ("weighted_bce", "unweighted_bce", "weighted_focal")
@@ -339,9 +340,21 @@ class Recipe:
 def load_common(path: Union[str, Path]) -> CommonConfig:
     """Read and validate the shared settings; `null`/unknown/missing keys raise."""
     values = _read_yaml(path)
+    # M §15.6.2 / §16 #8: a config written before the train-log prototype still loads;
+    # the absent (or null) block takes the documented defaults, an explicit block is
+    # validated like every other one (unknown inner keys raise).
+    if values.get("train_log") is None:
+        values["train_log"] = {"threshold": 0.5, "every_n_epochs": 1}
     _validate(values, _COMMON_SCHEMA, "")
     _require_choice(values["status"], _STATUSES, "status")
     _require_int(values["img_size"], "img_size")
+    threshold = _require_number(values["train_log"]["threshold"], "train_log.threshold")
+    if not 0.0 <= threshold <= 1.0:
+        raise ConfigError(
+            f"train_log.threshold: expected a probability in [0, 1], got {threshold!r}"
+        )
+    if _require_int(values["train_log"]["every_n_epochs"], "train_log.every_n_epochs") < 1:
+        raise ConfigError("train_log.every_n_epochs: must be >= 1")
     _require_int(values["cv"]["k_folds"], "cv.k_folds")
     _require_int(values["cv"]["max_epochs"], "cv.max_epochs")
     _require_int(values["train"]["batch_size"], "train.batch_size")
@@ -365,7 +378,7 @@ def load_common(path: Union[str, Path]) -> CommonConfig:
     _require_choice(values["geometric_aug"], ("stage2",), "geometric_aug")
     _require_choice(values["mixstyle"]["mix"], ("random",), "mixstyle.mix")
     _require_choice(
-        values["cost_rule"], ("optimizer_steps_x_params",), "cost_rule"
+        values["cost_rule"], ("train_flops",), "cost_rule"
     )
     for backbone in _BACKBONES:
         timm_name = values["backbones"][backbone]["timm_name"]
@@ -646,6 +659,9 @@ def compose_recipe(
         "deviations": copy.deepcopy(candidate_values["deviations"]),
         "img_size": common_values["img_size"],
         "cv": common_values["cv"],
+        "train_log": common_values.get(
+            "train_log", {"threshold": 0.5, "every_n_epochs": 1}
+        ),
         "optim": common_values["optim"],
         "schedule": common_values["schedule"],
         "train": common_values["train"],
@@ -727,7 +743,16 @@ def load_xai(path: Union[str, Path]) -> XaiConfig:
         raise ConfigError("bootstrap.n: must be >= 1")
     if _require_int(values["bootstrap"]["seed"], "bootstrap.seed") < 0:
         raise ConfigError("bootstrap.seed: must be >= 0")
-    _require_number_list(values["thresholds"], "thresholds")
+    thresholds = _require_number_list(values["thresholds"], "thresholds")
+    if len(thresholds) != len(FIXED_CAM_THRESHOLDS) or any(
+        left != right
+        for left, right in zip(sorted(thresholds), FIXED_CAM_THRESHOLDS)
+    ):
+        raise ConfigError(
+            "thresholds: the CAM binarisation thresholds are fixed at "
+            f"{list(FIXED_CAM_THRESHOLDS)} (protokol A7); no dataset or OOF round "
+            f"selects a threshold, got {thresholds}"
+        )
     _require_number_list(values["road_percentiles"], "road_percentiles")
     if _require_int(values["deletion"]["steps"], "deletion.steps") < 1:
         raise ConfigError("deletion.steps: must be >= 1")
@@ -759,8 +784,6 @@ def load_xai(path: Union[str, Path]) -> XaiConfig:
                 f"selected.l_option: expected a non-empty label, got "
                 f"{selected['l_option']!r}"
             )
-        if selected["cam_threshold"] is not None:
-            _require_number(selected["cam_threshold"], "selected.cam_threshold")
     if values["margins"] is not None:
         for key, value in values["margins"].items():
             if value is not None:

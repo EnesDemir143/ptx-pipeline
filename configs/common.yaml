@@ -8,6 +8,9 @@ cv:
   patience: 5             # epoch; = B
   min_delta: 0.0          # = B
   target_sensitivity: 0.95  # OOF τ kuralı (§5.3)
+train_log:                # M §15.6.2: yalnız tanı; seçimde/eşikte kullanılmaz
+  threshold: 0.5          # epoch başına eşikli metrikler 0,5'te
+  every_n_epochs: 1       # her epoch
 optim:
   name: adamw
   lr: 1.0e-4              # = B; B→C farkını scheduler+baş ile sınırlı tutar
@@ -58,4 +61,4 @@ head:
 backbones:
   densenet121:     {timm_name: densenet121}        # B ile aynı ağırlık; çözülen pretrained tag kayda yazılır
   efficientnet_b3: {timm_name: efficientnet_b3.ra2_in1k}
-cost_rule: optimizer_steps_x_params
+cost_rule: train_flops

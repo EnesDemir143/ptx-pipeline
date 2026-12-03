@@ -43,12 +43,10 @@ PROTOCOL_ROWS = {
 XAI_PENDING = [
     "selected.l_option",
     "selected.geometry",
-    "selected.cam_threshold",
     "margins.delta_F",
     "margins.eps_F",
     "margins.eps_AUPRC",
     "margins.delta_L",
-    "divergence_min_fraction",
     "area_tertiles",
 ]
 
@@ -115,6 +113,18 @@ def test_common_bad_enum_raises(tmp_path):
     payload["input"]["normalization"] = "zscore"
     path = _write_yaml(tmp_path / "common.yaml", payload)
     with pytest.raises(ConfigError, match="input.normalization"):
+        load_common(path)
+
+
+def test_cost_rule_is_train_flops_only(tmp_path):
+    common = load_common(COMMON_PATH)
+    assert common.to_dict()["cost_rule"] == "train_flops"
+
+    # The superseded proxy is removed, not accepted as an alias (clean cutover).
+    payload = _common_payload()
+    payload["cost_rule"] = "optimizer_steps_x_params"
+    path = _write_yaml(tmp_path / "common.yaml", payload)
+    with pytest.raises(ConfigError, match="cost_rule"):
         load_common(path)
 
 
@@ -476,7 +486,7 @@ def test_xai_draft_leaves_post_oof_fields_null():
     xai = load_xai(CONFIG_DIR / "xai.yaml")
     assert xai.status == "draft"
     values = xai.to_dict()
-    for key in ("selected", "margins", "divergence_min_fraction", "area_tertiles"):
+    for key in ("selected", "margins", "area_tertiles"):
         assert values[key] is None
     assert values["thresholds"] == [0.25, 0.5, 0.75]
     assert "blur_sigmas_px" not in values
@@ -484,12 +494,58 @@ def test_xai_draft_leaves_post_oof_fields_null():
     assert xai_lock_ready(xai) == XAI_PENDING
 
 
+def test_xai_thresholds_are_the_fixed_a7_set(tmp_path):
+    """A7: the CAM thresholds are fixed; no config may select another grid."""
+    source = yaml.safe_load((CONFIG_DIR / "xai.yaml").read_text(encoding="utf-8"))
+    assert load_xai(CONFIG_DIR / "xai.yaml").to_dict()["thresholds"] == [
+        0.25,
+        0.5,
+        0.75,
+    ]
+
+    reordered = copy.deepcopy(source)
+    reordered["thresholds"] = [0.75, 0.25, 0.5]
+    assert load_xai(_write_yaml(tmp_path / "reordered.yaml", reordered))
+
+    for grid in ([0.5], [0.25, 0.5], [0.25, 0.5, 0.75, 0.9], [0.1, 0.5, 0.9], [0.25, 0.5000000005, 0.75]):
+        payload = copy.deepcopy(source)
+        payload["thresholds"] = grid
+        with pytest.raises(ConfigError, match="thresholds.*fixed"):
+            load_xai(_write_yaml(tmp_path / "bad.yaml", payload))
+
+
+def test_xai_rejects_the_removed_cam_threshold_and_divergence_field(tmp_path):
+    """A7 removes the selected CAM threshold; B1 removes divergence_min_fraction."""
+    source = yaml.safe_load((CONFIG_DIR / "xai.yaml").read_text(encoding="utf-8"))
+
+    payload = copy.deepcopy(source)
+    payload["status"] = "approved"
+    payload["selected"] = {
+        "l_option": "head_conv",
+        "geometry": "full_extent",
+        "cam_threshold": 0.5,
+    }
+    payload["margins"] = {
+        "delta_F": 0.01,
+        "eps_F": 0.01,
+        "eps_AUPRC": 0.01,
+        "delta_L": 0.01,
+    }
+    payload["area_tertiles"] = [0.02, 0.06]
+    with pytest.raises(ConfigError, match="unknown key.*selected.cam_threshold"):
+        load_xai(_write_yaml(tmp_path / "selected.yaml", payload))
+
+    payload["selected"] = {"l_option": "head_conv", "geometry": "full_extent"}
+    payload["divergence_min_fraction"] = 0.5
+    with pytest.raises(ConfigError, match="unknown key.*divergence_min_fraction"):
+        load_xai(_write_yaml(tmp_path / "divergence.yaml", payload))
+
+
 def test_xai_lock_ready_clears_when_filled():
     values = load_xai(CONFIG_DIR / "xai.yaml").to_dict()
     values["selected"] = {
         "l_option": "features.norm5",
         "geometry": "full_extent",
-        "cam_threshold": 0.5,
     }
     values["margins"] = {
         "delta_F": 0.01,
@@ -497,7 +553,6 @@ def test_xai_lock_ready_clears_when_filled():
         "eps_AUPRC": 0.01,
         "delta_L": 0.01,
     }
-    values["divergence_min_fraction"] = 0.2
     values["area_tertiles"] = [0.1, 0.3]
     assert xai_lock_ready(values) == []
     # A partially filled block only clears the fields actually present.
@@ -549,7 +604,6 @@ def test_xai_rejects_the_removed_blur_keys(tmp_path):
         "l_option": "head_conv",
         "blur_sigma_px": 2.0,
         "geometry": "full_extent",
-        "cam_threshold": 0.5,
     }
     approved["margins"] = {
         "delta_F": 0.01,
@@ -558,7 +612,6 @@ def test_xai_rejects_the_removed_blur_keys(tmp_path):
         "delta_L": 0.01,
         "delta_R": 0.01,
     }
-    approved["divergence_min_fraction"] = 0.5
     approved["area_tertiles"] = [0.02, 0.06]
     with pytest.raises(ConfigError, match="unknown key.*selected.blur_sigma_px"):
         load_xai(_write_yaml(tmp_path / "selected.yaml", approved))
@@ -566,7 +619,6 @@ def test_xai_rejects_the_removed_blur_keys(tmp_path):
     approved["selected"] = {
         "l_option": "head_conv",
         "geometry": "full_extent",
-        "cam_threshold": 0.5,
     }
     with pytest.raises(ConfigError, match="unknown key.*margins.delta_R"):
         load_xai(_write_yaml(tmp_path / "margins.yaml", approved))
@@ -584,8 +636,7 @@ def test_xai_explicit_nulls_are_reported_as_pending(tmp_path):
     payload["status"] = "approved"
     payload["selected"] = {
         "l_option": "head_conv",
-        "geometry": "full_extent",
-        "cam_threshold": None,
+        "geometry": None,
     }
     payload["margins"] = {
         "delta_F": 0.01,
@@ -593,10 +644,9 @@ def test_xai_explicit_nulls_are_reported_as_pending(tmp_path):
         "eps_AUPRC": 0.01,
         "delta_L": 0.01,
     }
-    payload["divergence_min_fraction"] = 0.5
     payload["area_tertiles"] = [0.02, 0.06]
     path = _write_yaml(tmp_path / "xai.yaml", payload)
-    assert xai_lock_ready(load_xai(path)) == ["selected.cam_threshold"]
+    assert xai_lock_ready(load_xai(path)) == ["selected.geometry"]
 
 
 def test_xai_road_seed_is_a_required_non_negative_integer(tmp_path):
@@ -662,3 +712,59 @@ def test_common_yaml_is_not_mutated_by_loading():
     before = copy.deepcopy(_common_payload())
     load_common(COMMON_PATH)
     assert _common_payload() == before
+
+
+def test_train_log_missing_block_defaults_and_composes(tmp_path):
+    payload = _common_payload()
+    del payload["train_log"]
+    path = _write_yaml(tmp_path / "common.yaml", payload)
+    common = load_common(path)
+    assert common.to_dict()["train_log"] == {"threshold": 0.5, "every_n_epochs": 1}
+    candidate = load_candidate(CONFIG_DIR / "candidates" / "D01.yaml")
+    recipe = compose_recipe(common, candidate).to_dict()
+    assert recipe["train_log"] == {"threshold": 0.5, "every_n_epochs": 1}
+
+    # compose_recipe also accepts a plain dict that predates the block.
+    legacy = common.to_dict()
+    del legacy["train_log"]
+    recipe = compose_recipe(legacy, candidate).to_dict()
+    assert recipe["train_log"] == {"threshold": 0.5, "every_n_epochs": 1}
+
+
+def test_train_log_block_is_validated(tmp_path):
+    assert load_common(COMMON_PATH).to_dict()["train_log"] == {
+        "threshold": 0.5,
+        "every_n_epochs": 1,
+    }
+
+    payload = _common_payload()
+    payload["train_log"]["threshold"] = 42
+    path = _write_yaml(tmp_path / "common.yaml", payload)
+    with pytest.raises(ConfigError, match="train_log.threshold"):
+        load_common(path)
+
+    payload = _common_payload()
+    payload["train_log"]["every_n_epochs"] = 0
+    path = _write_yaml(tmp_path / "common.yaml", payload)
+    with pytest.raises(ConfigError, match="train_log.every_n_epochs"):
+        load_common(path)
+
+    payload = _common_payload()
+    payload["train_log"]["unexpected"] = 1
+    path = _write_yaml(tmp_path / "common.yaml", payload)
+    with pytest.raises(ConfigError, match="train_log.unexpected"):
+        load_common(path)
+
+
+def test_environment_reports_additive_hardware_keys():
+    from ptx3.provenance import environment
+
+    env = environment("cpu")
+    for key in ("python", "torch", "timm", "lightning", "device"):
+        assert key in env
+    for key in ("gpu_name", "cuda_version", "cudnn_version", "cpu_model"):
+        assert key in env
+    assert env["cuda_version"] is None or isinstance(env["cuda_version"], str)
+    assert env["cudnn_version"] is None or isinstance(env["cudnn_version"], str)
+    assert env["gpu_name"] is None or isinstance(env["gpu_name"], str)
+    assert env["cpu_model"] is None or isinstance(env["cpu_model"], str)
