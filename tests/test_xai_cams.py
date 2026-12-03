@@ -8,7 +8,9 @@ import torch.nn.functional as F
 from ptx3.model.heads import build_net
 from ptx3.xai.cams import (
     CamResult,
+    classify_divergence,
     divergence,
+    divergence_summary,
     g0,
     hirescam,
     hirescam_identity,
@@ -108,12 +110,105 @@ def test_layercam_fusion_is_tanh_of_the_per_image_max():
 
 def test_divergence_pearson_per_image(net, batch):
     result = hirescam(net, batch)
-    np.testing.assert_allclose(divergence(result.raw, result.raw), 1.0, atol=1e-12)
-    np.testing.assert_allclose(divergence(result.raw, -result.raw), -1.0, atol=1e-12)
+    identical = divergence(result.raw, result.raw)
+    assert np.isfinite(identical).all()
+    np.testing.assert_allclose(identical, 1.0, atol=1e-12)
+    # relu(raw) is the compared map: an all-negative map becomes contrast-free -> NaN.
     zeros = np.zeros_like(result.raw)
-    np.testing.assert_array_equal(divergence(zeros, result.raw), np.zeros(2))
+    values = divergence(zeros, result.raw)
+    assert values.dtype == np.float64
+    assert np.isnan(values).all()
     with pytest.raises(ValueError):
         divergence(result.raw, result.raw[:, :2, :2])
+
+
+def test_divergence_applies_relu_and_matches_hand_pearson():
+    a = np.array([[[1.0, 2.0], [3.0, 4.0]]])
+    b = np.array([[[1.0, 3.0], [2.0, 4.0]]])
+    # centered a = [-1.5, -0.5, 0.5, 1.5], centered b = [-1.5, 0.5, -0.5, 1.5]:
+    # dot = 4.0, sumsq = 5.0 each -> r = 0.8.
+    np.testing.assert_allclose(divergence(a, b), [0.8], rtol=0, atol=1e-15)
+    signed = np.array([[[-5.0, 3.0], [2.0, 4.0]]])
+    np.testing.assert_array_equal(
+        divergence(a, signed), divergence(a, np.maximum(signed, 0.0))
+    )
+    assert np.isnan(divergence(a, -np.abs(signed))[0])
+
+
+def test_divergence_undefined_rule_scales_with_magnitude():
+    partner = np.array([[[0.0, 1.0], [1.0, 2.0]]])
+    # ptp 2e-6 > 1e-6 * max(1, max|m|) -> defined.
+    tiny = np.array([[[0.0, 2.0e-6], [1.0e-6, 2.0e-6]]])
+    assert np.isfinite(divergence(tiny, partner)[0])
+    # ptp 1e-6 <= 1e-6 * 1 -> undefined.
+    flat = np.array([[[0.0, 1.0e-6], [5.0e-7, 1.0e-6]]])
+    assert np.isnan(divergence(flat, partner)[0])
+    # Large offset: ptp 5e-4 <= 1e-6 * 1000 -> undefined even though ptp > 1e-6.
+    offset = np.array([[[1000.0, 1000.0005], [1000.0002, 1000.0005]]])
+    assert np.isnan(divergence(offset, partner)[0])
+    # A constant map of any magnitude is undefined, and never reported as 0.0.
+    constant = np.full((1, 2, 2), 2.0)
+    assert np.isnan(divergence(constant, partner)[0])
+
+
+def test_classify_divergence_labels():
+    r = np.array([np.nan, 1.0, 1.0 - 5.0e-7, 1.0 - 1.0e-5, 0.5, -0.2])
+    np.testing.assert_array_equal(
+        classify_divergence(r),
+        ["tanımsız", "özdeş", "özdeş", "farklı", "farklı", "farklı"],
+    )
+    np.testing.assert_array_equal(
+        classify_divergence(np.array([0.9, 0.99])),
+        ["farklı", "farklı"],
+    )
+    np.testing.assert_array_equal(
+        classify_divergence(np.array([1.0 - 1.0e-3]), ident_tol=1.0e-2), ["özdeş"]
+    )
+
+
+def test_divergence_summary_hand_computed():
+    values = np.array([1.0] * 7 + [0.5, 0.2, -0.3] + [np.nan] * 3)
+    summary = divergence_summary(values)
+    assert summary["n"] == 13
+    assert summary["n_tanimsiz"] == 3
+    assert summary["n_tanimli"] == 10
+    assert summary["n_ozdes"] == 7
+    assert summary["n_farkli"] == 3
+    assert summary["f"] == 0.3
+    # one-sided 95% Clopper-Pearson lower bound, k = 3, n = 10: beta.ppf(0.05, 3, 8).
+    np.testing.assert_allclose(summary["f_lower"], 0.087264433914150327, rtol=1e-15)
+    assert summary["median"] == 1.0
+    np.testing.assert_allclose(summary["iqr"], [0.625, 1.0])
+    np.testing.assert_allclose([summary["p5"], summary["p95"]], [-0.075, 1.0])
+    assert summary["status"] == "uygulanabilir"
+
+
+def test_divergence_summary_all_defined_as_farkli_gives_positive_bound():
+    summary = divergence_summary(np.array([0.5, 0.4, 0.3]))
+    assert summary["n_farkli"] == 3 and summary["f"] == 1.0
+    # beta.ppf(0.05, 3, 1) = 0.05 ** (1 / 3).
+    np.testing.assert_allclose(summary["f_lower"], 0.36840314986403871, rtol=1e-15)
+    assert summary["status"] == "uygulanabilir"
+
+
+def test_divergence_summary_all_identical_is_not_applicable():
+    summary = divergence_summary(np.array([1.0, 1.0, 1.0]))
+    assert (summary["n_ozdes"], summary["n_farkli"]) == (3, 0)
+    assert summary["f"] == 0.0
+    assert summary["f_lower"] == 0.0
+    assert summary["status"] == "uygulanamaz"
+
+
+def test_divergence_summary_without_defined_images():
+    summary = divergence_summary(np.array([np.nan, np.nan]))
+    assert summary["n"] == 2
+    assert summary["n_tanimsiz"] == 2 and summary["n_tanimli"] == 0
+    assert (summary["n_ozdes"], summary["n_farkli"]) == (0, 0)
+    assert summary["f"] is None
+    assert summary["f_lower"] == 0.0
+    assert summary["iqr"] == [None, None]
+    assert summary["median"] is None and summary["p5"] is None and summary["p95"] is None
+    assert summary["status"] == "uygulanamaz"
 
 
 def _correlation(own_map, library_map_2d):

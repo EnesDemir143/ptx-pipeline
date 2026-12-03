@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Sequence, Tuple, Union
 
 import numpy as np
 import torch
+from scipy.stats import beta
 from torch import nn
 
 from pytorch_grad_cam import GradCAM, HiResCAM, LayerCAM
@@ -199,14 +200,27 @@ def layercam_fusion(maps_at_input_grid: Sequence[np.ndarray]) -> np.ndarray:
     return scaled.max(axis=0).astype(np.float32)
 
 
-def divergence(g0_raw: np.ndarray, h_raw: np.ndarray) -> np.ndarray:
-    """Per-image Pearson correlation between the G0 and HiResCAM raw maps.
+DIVERGENCE_UNDEFINED_RTOL = 1.0e-6
+DIVERGENCE_IDENT_TOL = 1.0e-6
 
-    A contrast-free map has no defined correlation; it is reported as ``0.0`` (the
-    ``divergence_min_fraction`` rule in ``xai.yaml`` decides what counts as diverged).
+
+def _is_contrast_free(image: np.ndarray) -> bool:
+    """``ptp <= 1e-6 * max(1, max|m|)``: no contrast to correlate (B1)."""
+    peak = float(np.max(np.abs(image)))
+    return float(np.ptp(image)) <= DIVERGENCE_UNDEFINED_RTOL * max(1.0, peak)
+
+
+def divergence(raw_a: np.ndarray, raw_b: np.ndarray) -> np.ndarray:
+    """Per-image Pearson r between ``relu(raw_a)`` and ``relu(raw_b)``, float64.
+
+    Inputs are the signed pre-ReLU raw maps ``(B, h, w)`` of two CAM methods (the B1
+    G0/HiResCAM pair); the ReLU is applied here, matching the scored map. A pair whose
+    either map is contrast-free (``ptp <= 1e-6 * max(1, max|m|)``) has no defined
+    correlation and is returned as ``NaN`` -- never as ``0.0``, which would be a value.
+    Use ``classify_divergence`` and ``divergence_summary`` to interpret the values.
     """
-    first = np.asarray(g0_raw, dtype=np.float64)
-    second = np.asarray(h_raw, dtype=np.float64)
+    first = np.maximum(np.asarray(raw_a, dtype=np.float64), 0.0)
+    second = np.maximum(np.asarray(raw_b, dtype=np.float64), 0.0)
     if first.ndim != 3 or second.ndim != 3:
         raise ValueError(
             f"divergence needs (B, h, w) maps, got {first.shape} and {second.shape}"
@@ -217,16 +231,74 @@ def divergence(g0_raw: np.ndarray, h_raw: np.ndarray) -> np.ndarray:
         )
     flat_first = first.reshape(first.shape[0], -1)
     flat_second = second.reshape(second.shape[0], -1)
-    values = np.zeros(first.shape[0], dtype=np.float64)
+    values = np.full(first.shape[0], np.nan, dtype=np.float64)
     for index in range(first.shape[0]):
-        left = flat_first[index] - flat_first[index].mean()
-        right = flat_second[index] - flat_second[index].mean()
+        left_map = flat_first[index]
+        right_map = flat_second[index]
+        if _is_contrast_free(left_map) or _is_contrast_free(right_map):
+            continue
+        left = left_map - left_map.mean()
+        right = right_map - right_map.mean()
         denominator = float(np.sqrt((left * left).sum() * (right * right).sum()))
-        if denominator == 0.0:
-            values[index] = 0.0
-        else:
-            values[index] = float((left * right).sum() / denominator)
+        values[index] = float((left * right).sum() / denominator)
     return values
+
+
+def classify_divergence(
+    r: np.ndarray, ident_tol: float = DIVERGENCE_IDENT_TOL
+) -> np.ndarray:
+    """Per-image status: ``'tanımsız'`` (NaN), ``'özdeş'`` (``r >= 1 - ident_tol``), ``'farklı'``."""
+    values = np.atleast_1d(np.asarray(r, dtype=np.float64))
+    statuses = np.full(values.shape, "farklı", dtype="<U8")
+    statuses[np.isnan(values)] = "tanımsız"
+    statuses[values >= 1.0 - ident_tol] = "özdeş"
+    return statuses
+
+
+def divergence_summary(values: np.ndarray, alpha: float = 0.05) -> Dict[str, Any]:
+    """B1 divergence summary over the defined images; ``status`` is the applicability label.
+
+    ``f = n_farklı / n_tanımlı``; ``f_lower`` is the one-sided ``1 - alpha``
+    Clopper-Pearson lower bound ``beta.ppf(alpha, k, n - k + 1)`` (``0.0`` for ``k = 0``).
+    ``'uygulanabilir'`` iff ``f_lower > 0``. This is *not* the identity-check verdict: the
+    caller keeps ``'sınanmadı'`` for a failed HiResCAM identity separately.
+    """
+    array = np.asarray(values, dtype=np.float64).reshape(-1)
+    defined = array[~np.isnan(array)]
+    n = int(array.size)
+    n_tanimli = int(defined.size)
+    n_tanimsiz = n - n_tanimli
+    statuses = classify_divergence(defined)
+    n_ozdes = int(np.count_nonzero(statuses == "özdeş"))
+    n_farkli = n_tanimli - n_ozdes
+    if n_tanimli:
+        median = float(np.median(defined))
+        p25, p75 = (float(v) for v in np.percentile(defined, [25.0, 75.0]))
+        p5, p95 = (float(v) for v in np.percentile(defined, [5.0, 95.0]))
+        fraction = n_farkli / n_tanimli
+        lower = (
+            float(beta.ppf(alpha, n_farkli, n_tanimli - n_farkli + 1))
+            if n_farkli
+            else 0.0
+        )
+    else:
+        median = p25 = p75 = p5 = p95 = None
+        fraction = None
+        lower = 0.0
+    return {
+        "n": n,
+        "n_tanimsiz": n_tanimsiz,
+        "n_tanimli": n_tanimli,
+        "n_ozdes": n_ozdes,
+        "n_farkli": n_farkli,
+        "median": median,
+        "iqr": [p25, p75],
+        "p5": p5,
+        "p95": p95,
+        "f": fraction,
+        "f_lower": lower,
+        "status": "uygulanabilir" if lower > 0.0 else "uygulanamaz",
+    }
 
 
 def hirescam_identity(

@@ -31,9 +31,10 @@ A failed HiResCAM identity is not fatal at this stage: the seed is recorded as
 
 from __future__ import annotations
 
+import functools
 import json
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -44,13 +45,24 @@ from sharpness_matters.ptx.corrected.make_chexlocalize import (
     XAI_MANIFEST_NAME as CHEXLOCALIZE_XAI_MANIFEST,
 )
 from sharpness_matters.ptx.datasets.chexlocalize_dataset import CheXlocalizeDataset
+from sharpness_matters.ptx.datasets.ptx498_dataset import (
+    COHORT_MANIFEST_NAME as PTX498_COHORT_MANIFEST,
+)
 
-from ptx3.config import load_xai, recipe_sha256, xai_lock_ready
+from ptx3.config import (
+    FIXED_CAM_THRESHOLDS,
+    load_xai,
+    recipe_sha256,
+    xai_lock_ready,
+)
 from ptx3.lock import LockError, lock_file, require_locked, write_once_json
 from ptx3.model.classifier import PTXClassifier
-from ptx3.provenance import pipeline_root
+from ptx3.provenance import git_commit, pipeline_root
 from ptx3.transforms import build_eval_transform
 from ptx3.xai.cams import (
+    classify_divergence,
+    divergence,
+    divergence_summary,
     g0,
     hirescam,
     hirescam_identity,
@@ -58,15 +70,49 @@ from ptx3.xai.cams import (
     layercam_fusion,
 )
 from ptx3.xai.geometry import RULES
-from ptx3.xai.localization import ROW_COLUMNS, score_image
+from ptx3.xai.faithfulness import (
+    ATOM_PX,
+    MIN_RANDOM_REPETITIONS,
+    RANDOM_ROAD_REPETITIONS,
+)
+from ptx3.xai.localization import (
+    ROW_COLUMNS,
+    fixed_thresholds,
+    overlap_summary,
+    score_image,
+)
 from ptx3.xai.run_oof import (
+    CURVE_INDEX_COLUMNS,
+    MAP_INDEX_COLUMNS,
     TERTILES_JSON,
-    mean_mask_stream,
-    net_device,
-    resolve_device,
-    faithfulness_values,
+    XAI_COST_JSON,
+    XAI_COST_SPEC,
+    _NormalizedInputNet,
+    _image_file,
+    atomic_savez,
+    atomic_write_frame,
+    curve_meta,
+    faithfulness_curves,
+    frozen_manifest_sha256,
+    map_index_row,
+    selected_id_digest,
     map_on_gt_grid,
     map_on_input_grid,
+    mean_mask_stream,
+    measure_xai_cost,
+    net_device,
+    normalization_pair,
+    publish_xai_cost,
+    random_baseline,
+    random_curve_arrays,
+    raw_map_key,
+    raw_map_meta,
+    require_full_road_curve,
+    resolve_device,
+    run_xai_cost,
+    select_xai_cost_subset,
+    to_raw_input,
+    utc_now,
     xai_values,
 )
 from ptx3.xai.targets import parse_l_candidate
@@ -82,8 +128,52 @@ G0_METHOD = "g0"
 H_METHOD = "hirescam"
 L_METHOD = "l"
 BASELINE_METHOD = "mean_mask"
-FAITHFULNESS_COLUMNS = ["road_morf", "road_lerf", "deletion_auc", "insertion_auc"]
+E3_COHORT = "ptx498"
+BASELINE_MODEL_NAME = "densenet"
+BASELINE_IMG_SIZE = 512
+BASELINE_FOLDS = 5
+BASELINE_LAYER = "features.denseblock4"
+# Stage 2 replays the baseline CAM by averaging folds on the input grid and a bilinear
+# full-frame resize to the GT grid (`saliency_eval.resize_to_gt_grid`) -- the
+# ``full_extent`` rule -- whatever the FD run's selected geometry is.
+BASELINE_GEOMETRY = "full_extent"
+BASELINE_STAGE = "baseline_cv_final"
+BASELINE_DIR = "baseline_cv"
+BASELINE_SUMMARY_JSON = "baseline_cv.json"
+FAITHFULNESS_COLUMNS = [
+    "road_morf",
+    "road_lerf",
+    "road_morf_full",
+    "road_lerf_full",
+    "deletion_auc",
+    "insertion_auc",
+    "random_deletion_auc",
+    "random_insertion_auc",
+    "random_road_morf",
+    "random_road_lerf",
+    "random_road_morf_full",
+    "random_road_lerf_full",
+    "road_seed",
+]
 EXTRA_COLUMNS = ["patient_id", "split"]
+
+#: Frozen manifest file that defines each XAI cohort's ids and order.
+_COHORT_MANIFESTS = {
+    E3_COHORT: PTX498_COHORT_MANIFEST,
+    # `_final_datasets` builds the final E4-XAI cohort from the XAI manifest with
+    # masks, not from the classification-only `chexlocalize_cls.csv`.
+    "chexlocalize": CHEXLOCALIZE_XAI_MANIFEST,
+}
+
+
+def cohort_manifest_sha256(cohort: str) -> Optional[str]:
+    """Real SHA-256 of the cohort's frozen manifest, or ``None`` when it is absent.
+
+    The XAI-cost subset order is derived from this digest. A missing manifest is
+    recorded as missing; the ids are never hashed and passed off as a manifest hash.
+    """
+    name = _COHORT_MANIFESTS.get(str(cohort))
+    return None if name is None else frozen_manifest_sha256(name)
 
 
 def require_geometry_rule(rule: Any, source: str) -> str:
@@ -165,6 +255,8 @@ _SETTINGS_KEYS = (
     "road_percentiles",
     "deletion_steps",
     "deletion_baseline",
+    "atom_px",
+    "random_repetitions",
     "identity_rtol",
     "sanity",
     "bootstrap",
@@ -232,6 +324,12 @@ def _pilot_settings(summary: Dict[str, Any], source: Path) -> Dict[str, Any]:
         "road_percentiles"
     ]:
         raise LockError(f"{source}: settings.road_percentiles is not a non-empty list")
+    for key in ("atom_px", "random_repetitions"):
+        value = settings[key]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise LockError(f"{source}: settings.{key} must be a positive integer")
+    if settings["random_repetitions"] < 5:
+        raise LockError(f"{source}: settings.random_repetitions must be at least 5")
     if settings["fusion_layers"] is not None and (
         not isinstance(settings["fusion_layers"], (list, tuple))
         or not settings["fusion_layers"]
@@ -376,12 +474,14 @@ def lock_xai(
 
     selected = values["selected"]
     thresholds = _pilot_numbers(summary, "thresholds", summary_path)
-    cam_threshold = float(selected["cam_threshold"])
-    if not any(abs(cam_threshold - value) <= 1e-9 for value in thresholds):
+    configured_thresholds = fixed_thresholds(values["thresholds"], f"{path}: thresholds")
+    if not _same(
+        sorted(configured_thresholds), sorted(float(value) for value in thresholds)
+    ):
         raise LockError(
-            f"{path}: selected.cam_threshold {cam_threshold} is not one of the pilot's "
-            f"thresholds {thresholds} (from {summary_path}); the final comparison "
-            "would match no pilot row (protokol §9.7)"
+            f"{path}: thresholds {configured_thresholds} differ from the pilot's "
+            f"{thresholds} (from {summary_path}); A7 fixes them at "
+            f"{list(FIXED_CAM_THRESHOLDS)}, so the lock cannot freeze a different grid"
         )
 
     registered = [parse_l_candidate(entry)[0] for entry in candidates]
@@ -431,6 +531,12 @@ def lock_xai(
             "deletion.baseline",
             str(values["deletion"]["baseline"]),
             settings["deletion_baseline"],
+        ),
+        ("atom_px", int(ATOM_PX), settings["atom_px"]),
+        (
+            "random_repetitions",
+            int(MIN_RANDOM_REPETITIONS),
+            settings["random_repetitions"],
         ),
         (
             "identity_rtol",
@@ -666,9 +772,31 @@ def _seed_record(fd_root: Path, winner: str, seed: int) -> Dict[str, Any]:
     return record
 
 
-def _model_net(checkpoint: Path, device: str):
+def _checkpoint_snapshot(checkpoint: Path, expected_sha256: Optional[str]) -> Any:
+    """One in-memory byte snapshot of a checkpoint, verified against its recorded hash.
+
+    The bytes that are hashed are the very bytes handed to the loader, so a file swapped
+    (even temporarily) around the load can never be labelled with the recorded SHA-256.
+    """
+    import hashlib
+    import io
+
+    data = Path(checkpoint).read_bytes()
+    if expected_sha256 is not None:
+        actual = hashlib.sha256(data).hexdigest()
+        if actual != str(expected_sha256):
+            raise RuntimeError(
+                f"{checkpoint}: sha256 mismatch at load time: recorded "
+                f"{expected_sha256}, loaded bytes hash to {actual}"
+            )
+    return io.BytesIO(data)
+
+
+def _model_net(checkpoint: Path, device: str, expected_sha256: Optional[str] = None):
     model = PTXClassifier.load_from_checkpoint(
-        str(checkpoint), pretrained=False, map_location=device
+        _checkpoint_snapshot(checkpoint, expected_sha256),
+        pretrained=False,
+        map_location=device,
     )
     model.eval()
     return model.export_inference_net()
@@ -681,6 +809,392 @@ def _as_batch(data: Any) -> torch.Tensor:
     if tensor.dim() != 3:
         raise ValueError(f"one image must be (C, H, W), got shape {tuple(tensor.shape)}")
     return tensor.unsqueeze(0)
+
+
+class _BaselineNet(torch.nn.Module):
+    """Stage-2 baseline timm network under the name ``backbone`` the CAM hooks resolve.
+
+    ``cams.g0`` addresses a layer as ``net.backbone.get_submodule(name)``; the baseline
+    is the author's plain GAP + FC timm model, so the one layer G0 explains is a
+    backbone layer (``BASELINE_LAYER``), not a Draelos ``head_conv``.
+    """
+
+    def __init__(self, backbone: torch.nn.Module):
+        super().__init__()
+        self.backbone = backbone
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.backbone(x)
+
+
+def _load_baseline_net(
+    checkpoint: Path, device: str, expected_sha256: Optional[str] = None
+) -> torch.nn.Module:
+    """Rebuild one stage-2 baseline fold network from its Lightning checkpoint.
+
+    ``CNNBinaryClassifier`` wraps ``timm.create_model(name, in_chans=1, num_classes=1)``
+    as ``self.model``; loading the checkpoint through ``load_from_checkpoint`` would
+    re-download ImageNet weights only to overwrite them, so the identical timm model is
+    built without pretraining and the ``model.`` state is loaded strictly.
+    """
+    import timm
+
+    payload = torch.load(
+        _checkpoint_snapshot(checkpoint, expected_sha256), map_location=device
+    )
+    hyper = payload.get("hyper_parameters") or {}
+    model_name = hyper.get("model_name")
+    if not model_name:
+        raise RuntimeError(
+            f"{checkpoint}: the checkpoint records no model_name hyper-parameter; "
+            "the baseline architecture cannot be established"
+        )
+    state = {
+        key[len("model."):]: value
+        for key, value in payload["state_dict"].items()
+        if key.startswith("model.")
+    }
+    model = timm.create_model(
+        str(model_name), pretrained=False, num_classes=1, in_chans=1
+    )
+    model.load_state_dict(state, strict=True)
+    net = _BaselineNet(model).to(device)
+    net.eval()
+    return net
+
+
+def _baseline_cv_record(baseline_cv_root: Any) -> Dict[str, Any]:
+    """Verified stage-2 CV record of the corrected baseline B (five fold identities).
+
+    The record is read byte-for-byte from ``<root>/densenet/densenet_512_logs``. A
+    bundle trained on another machine stores that machine's absolute (e.g. Windows)
+    checkpoint paths, so each fold's file is looked up at the recorded path only when it
+    exists here and otherwise at the canonical bundle location
+    ``<run dir>/checkpoints/fold_<k>/<recorded file name>``; only the recorded *file
+    name* is reused, never its directories. Either way the file's SHA-256 must equal
+    the recorded one. Exactly folds 0..4 are required (protokol §7.3).
+    """
+    from pathlib import PureWindowsPath
+
+    run = (
+        Path(baseline_cv_root)
+        / BASELINE_MODEL_NAME
+        / "{}_{}_logs".format(BASELINE_MODEL_NAME, BASELINE_IMG_SIZE)
+    )
+    record_path = run / "cv_record.json"
+    if not record_path.is_file():
+        raise RuntimeError(f"baseline cv record not found: {record_path}")
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    entries = record.get("folds")
+    if not isinstance(entries, list) or [
+        int(entry["fold"]) for entry in sorted(entries, key=lambda e: int(e["fold"]))
+    ] != list(range(BASELINE_FOLDS)):
+        raise RuntimeError(
+            f"{record_path}: the baseline cv record must hold exactly the fold "
+            f"indices 0..{BASELINE_FOLDS - 1}"
+        )
+    if int(record.get("k_folds", -1)) != BASELINE_FOLDS:
+        raise RuntimeError(f"{record_path}: k_folds must be {BASELINE_FOLDS}")
+    folds = []
+    for entry in sorted(entries, key=lambda e: int(e["fold"])):
+        fold = int(entry["fold"])
+        recorded = str(entry["checkpoint_path"])
+        name = PureWindowsPath(recorded).name
+        candidates = [Path(recorded)] if "\\" not in recorded else []
+        candidates.append(run / "checkpoints" / "fold_{}".format(fold) / name)
+        checkpoint = next((path for path in candidates if path.is_file()), None)
+        if checkpoint is None or not name:
+            raise RuntimeError(
+                f"fold {fold}: baseline checkpoint is missing; recorded "
+                f"{recorded!r}, looked for {[str(path) for path in candidates]}"
+            )
+        actual = sha256_file(checkpoint)
+        if actual != str(entry["sha256"]):
+            raise RuntimeError(
+                f"fold {fold}: sha256 mismatch for {checkpoint}: recorded "
+                f"{entry['sha256']}, file has {actual}"
+            )
+        resolved = dict(entry)
+        resolved["recorded_checkpoint_path"] = recorded
+        resolved["checkpoint_path"] = str(checkpoint)
+        folds.append(resolved)
+    if len({entry["checkpoint_path"] for entry in folds}) != BASELINE_FOLDS or len(
+        {str(entry["sha256"]) for entry in folds}
+    ) != BASELINE_FOLDS:
+        raise RuntimeError(
+            f"{record_path}: the five fold checkpoints must be five distinct files with "
+            "five distinct SHA-256 values (one checkpoint cannot stand for several folds)"
+        )
+    return {
+        "record": record,
+        "record_path": record_path,
+        "record_sha256": sha256_file(record_path),
+        "folds": folds,
+    }
+
+
+def _baseline_e3_dataset() -> Any:
+    """E3 images exactly as B's own saliency evaluation reads them.
+
+    The baseline was trained on stage 2's per-image min-max input, not on the FD
+    recipe's transform, so its G0 must be computed from stage 2's default
+    ``OODTestDataset`` pipeline at B's 512 input size.
+    """
+    from sharpness_matters.ptx.datasets.ptx498_dataset import OODTestDataset
+
+    return OODTestDataset(img_size=BASELINE_IMG_SIZE)
+
+
+def _write_baseline_g0(
+    baseline: Dict[str, Any],
+    dataset: Any,
+    expected_ids: Sequence[str],
+    out_root: Path,
+    stage_root: Path,
+    *,
+    code_commit: str,
+    device: str,
+) -> Dict[str, Any]:
+    """Write the five fold signed raw G0 maps of every E3 image (protokol §13.1, B4).
+
+    One compressed ``.npz`` per image holds ``raw|G0|fold<k>`` (float32, ReLU öncesi,
+    the layer's natural grid) for k = 0..4 and a ``meta`` JSON per key with the fold and
+    that fold's checkpoint SHA-256. Fold averaging, per-image min-max and thresholds are
+    stage-2 scoring and are never applied here. Returns the archive summary.
+    """
+    ids = [str(value) for value in dataset.image_ids]
+    if sorted(ids) != sorted(str(value) for value in expected_ids):
+        raise RuntimeError(
+            "the baseline E3 loader and the FD E3 cohort do not hold the same images "
+            f"({len(ids)} vs {len(expected_ids)})"
+        )
+    index_of = {image_id: position for position, image_id in enumerate(ids)}
+    ordered = [str(value) for value in expected_ids]
+    maps_dir = stage_root / "maps" / E3_COHORT
+    img_size = int(baseline["record"]["img_size"])
+    created = utc_now()
+    files: Dict[str, str] = {}
+    arrays_by_image: Dict[str, Dict[str, np.ndarray]] = {}
+    meta_by_image: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    probs: Dict[Tuple[str, int], float] = {}
+    for entry in baseline["folds"]:
+        fold = int(entry["fold"])
+        checkpoint = Path(entry["checkpoint_path"])
+        net = _load_baseline_net(checkpoint, device, str(entry["sha256"]))
+        for image_id in ordered:
+            item = dataset[index_of[image_id]]
+            x = _as_batch(item["data"]).to(net_device(net))
+            with torch.no_grad():
+                probs[(image_id, fold)] = float(
+                    torch.sigmoid(net(x)).reshape(-1)[0].detach().cpu()
+                )
+            raw = np.asarray(g0(net, x, BASELINE_LAYER).raw[0], dtype=np.float32)
+            key = "raw|G0|fold{}".format(fold)
+            arrays_by_image.setdefault(image_id, {})[key] = raw
+            meta_by_image.setdefault(image_id, {})[key] = raw_map_meta(
+                "G0",
+                BASELINE_LAYER,
+                raw.shape,
+                BASELINE_GEOMETRY,
+                img_size,
+                str(entry["sha256"]),
+                fold,
+                code_commit,
+                None,
+            )
+        del net
+    index_rows: List[Dict[str, Any]] = []
+    for image_id in ordered:
+        arrays = dict(arrays_by_image[image_id])
+        meta = meta_by_image[image_id]
+        arrays["meta"] = np.asarray(json.dumps(meta, sort_keys=True))
+        path = _image_file(maps_dir, image_id)
+        digest = atomic_savez(path, arrays)
+        files[image_id] = str(out_root / path.relative_to(stage_root))
+        for key, raw in arrays_by_image[image_id].items():
+            entry_meta = meta[key]
+            index_rows.append(
+                map_index_row(
+                    image_id=image_id,
+                    cohort=E3_COHORT,
+                    stage=BASELINE_STAGE,
+                    fold=entry_meta["fold"],
+                    method="G0",
+                    layer=BASELINE_LAYER,
+                    array=raw,
+                    prob=probs[(image_id, int(entry_meta["fold"]))],
+                    checkpoint_sha256=entry_meta["checkpoint_sha256"],
+                    geometry=BASELINE_GEOMETRY,
+                    img_size=img_size,
+                    file=out_root / path.relative_to(stage_root),
+                    file_sha256=digest,
+                    created_utc=created,
+                )
+            )
+    index_path = out_root / "maps_index_{}.csv".format(E3_COHORT)
+    atomic_write_frame(
+        pd.DataFrame(index_rows, columns=MAP_INDEX_COLUMNS),
+        stage_root / index_path.name,
+    )
+    summary = {
+        "cohort": E3_COHORT,
+        "model_name": BASELINE_MODEL_NAME,
+        "img_size": img_size,
+        "target_layer": BASELINE_LAYER,
+        "geometry": BASELINE_GEOMETRY,
+        "cv_record": str(baseline["record_path"]),
+        "cv_record_sha256": baseline["record_sha256"],
+        "folds": [
+            {
+                "fold": int(entry["fold"]),
+                "checkpoint": str(entry["checkpoint_path"]),
+                "recorded_checkpoint_path": entry["recorded_checkpoint_path"],
+                "checkpoint_sha256": str(entry["sha256"]),
+            }
+            for entry in baseline["folds"]
+        ],
+        "n_images": len(ordered),
+        "n_map_files": len(files),
+        "maps_index_csv": str(index_path),
+        "code_commit": code_commit,
+        "created_utc": created,
+    }
+    summary_path = stage_root / BASELINE_SUMMARY_JSON
+    summary_path.write_text(
+        json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    lock_file(summary_path)
+    return summary
+
+
+def _archive_baseline_g0(
+    baseline: Dict[str, Any],
+    dataset: Any,
+    expected_ids: Sequence[str],
+    out_root: Path,
+    **options: Any,
+) -> Dict[str, Any]:
+    """Build the baseline archive in a staging directory and publish it atomically.
+
+    The archive is complete only once ``baseline_cv.json`` exists under ``out_root``: a
+    failure removes this invocation's own staging directory and publishes nothing, so a
+    retry never meets write-once files carrying another run's timestamps. Staging
+    directories left by killed runs are never touched.
+    """
+    import os
+    import shutil
+
+    import tempfile
+
+    out_root.parent.mkdir(parents=True, exist_ok=True)
+    # A directory this invocation alone owns: pre-existing staging paths (an earlier
+    # killed run's) are left untouched and only our own is ever removed.
+    stage_root = Path(
+        tempfile.mkdtemp(prefix=out_root.name + ".staging-", dir=str(out_root.parent))
+    )
+    try:
+        summary = _write_baseline_g0(
+            baseline, dataset, expected_ids, out_root, stage_root, **options
+        )
+        os.replace(stage_root, out_root)
+    except BaseException:
+        shutil.rmtree(stage_root, ignore_errors=True)
+        raise
+    return summary
+
+
+def _publish_mean_mask(path: Path, arrays: Dict[str, Any]) -> None:
+    """Write the B-gate mean mask, or accept an identical locked earlier copy.
+
+    The ``.npz`` bytes carry timestamps, so a retry after a failure that came later in
+    the run cannot republish them byte-identically. A published copy is reused only when
+    its lock hash verifies and its arrays and geometry equal this run's; anything else
+    is refused and left untouched.
+    """
+    if not path.exists():
+        atomic_savez(path, arrays)
+        return
+    sidecar_missing = not Path(str(path) + ".sha256").exists()
+    if not sidecar_missing:
+        require_locked(path)
+    with np.load(path) as stored:
+        same = (
+            np.array_equal(stored["mean_mask"], arrays["mean_mask"])
+            and int(stored["n_masks"]) == int(arrays["n_masks"])
+        )
+        old_meta = json.loads(str(stored["meta"]))
+    new_meta = json.loads(str(arrays["meta"]))
+    for key in ("stage", "geometry", "img_size"):
+        same = same and old_meta.get(key) == new_meta.get(key)
+    if not same:
+        raise RuntimeError(
+            f"{path}: a locked mean mask from another run differs from this run's; "
+            "refusing to overwrite it (use a new out_dir)"
+        )
+    if sidecar_missing:
+        # An interrupted publish left the data without its hash file. The content equals
+        # this run's, so only the missing sidecar is written; the data is not touched.
+        lock_file(path)
+
+
+def _reuse_baseline_archive(
+    baseline: Dict[str, Any],
+    expected_ids: Sequence[str],
+    out_root: Path,
+    *,
+    code_commit: str,
+) -> Dict[str, Any]:
+    """Validate an already published baseline-CV G0 archive against this run's inputs."""
+    summary_path = out_root / BASELINE_SUMMARY_JSON
+    require_locked(summary_path)
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    expected_folds = [
+        (int(entry["fold"]), str(entry["checkpoint_path"]), str(entry["sha256"]))
+        for entry in baseline["folds"]
+    ]
+    stored_folds = [
+        (int(entry["fold"]), str(entry["checkpoint"]), str(entry["checkpoint_sha256"]))
+        for entry in summary.get("folds", [])
+    ]
+    checks = {
+        "cohort": E3_COHORT,
+        "model_name": BASELINE_MODEL_NAME,
+        "img_size": int(baseline["record"]["img_size"]),
+        "target_layer": BASELINE_LAYER,
+        "geometry": BASELINE_GEOMETRY,
+        "cv_record_sha256": baseline["record_sha256"],
+        "code_commit": code_commit,
+        "n_images": len(expected_ids),
+    }
+    wrong = [key for key, value in checks.items() if summary.get(key) != value]
+    if stored_folds != expected_folds:
+        wrong.append("folds")
+    if wrong:
+        raise RuntimeError(
+            f"{summary_path}: the published baseline archive does not match this run "
+            f"({wrong}); it was left untouched (use a new out_dir)"
+        )
+    index_path = out_root / "maps_index_{}.csv".format(E3_COHORT)
+    require_locked(index_path)
+    index = pd.read_csv(index_path, dtype={"image_id": str})
+    if sorted(set(index["image_id"])) != sorted(str(value) for value in expected_ids) or len(
+        index
+    ) != len(expected_ids) * BASELINE_FOLDS:
+        raise RuntimeError(f"{index_path}: the published index does not cover this E3 cohort")
+    shas = {fold: sha for fold, _path, sha in expected_folds}
+    maps_dir = out_root / "maps" / E3_COHORT
+    for image_id in expected_ids:
+        path = _image_file(maps_dir, str(image_id))
+        require_locked(path)
+        with np.load(path) as stored:
+            meta = json.loads(str(stored["meta"]))
+            for fold in range(BASELINE_FOLDS):
+                key = "raw|G0|fold{}".format(fold)
+                if key not in stored.files or meta[key]["checkpoint_sha256"] != shas[fold]:
+                    raise RuntimeError(
+                        f"{path}: {key} is missing or bound to another checkpoint"
+                    )
+    return summary
 
 
 def _require_xai_lock_record(
@@ -784,7 +1298,79 @@ def _require_smoke_out_dir(
             )
 
 
-def run_final_xai(
+def _final_baseline_cost(
+    baseline: Optional[Dict[str, Any]],
+    baseline_data: Any,
+    subset: Dict[str, Any],
+    device: Any,
+) -> Dict[str, Any]:
+    """XAI cost of the corrected baseline-CV G0 map (best effort, never fatal).
+
+    The cost table lists the baseline cam next to G0/H/L. Its G0 is explained on stage
+    2's own 512 pipeline, so the subset ids are matched against the baseline dataset
+    and fold 0's checkpoint stands for the five-fold archive (the archive itself still
+    computes every fold). Any failure is recorded, never raised into the run.
+    """
+    if baseline is None or baseline_data is None:
+        return {
+            "status": "not_measured",
+            "reason": "no corrected baseline-CV model in this run",
+        }
+    try:
+        baseline_ids = [str(value) for value in baseline_data.image_ids]
+        index = {image_id: position for position, image_id in enumerate(baseline_ids)}
+        present = [
+            image_id for image_id in subset["image_ids"] if image_id in index
+        ]
+        missing = [
+            image_id for image_id in subset["image_ids"] if image_id not in index
+        ]
+        if not present:
+            return {
+                "status": "not_measured",
+                "reason": (
+                    "no subset image id is present in the baseline dataset; "
+                    f"{len(missing)} id(s) unmatched"
+                ),
+            }
+        baseline_subset = dict(subset)
+        baseline_subset["image_ids"] = present
+        baseline_subset["n"] = len(present)
+        baseline_subset["id_digest"] = selected_id_digest(present)
+        samples = [
+            (image_id, _as_batch(baseline_data[index[image_id]]["data"]))
+            for image_id in present
+        ]
+        fold = baseline["folds"][0]
+        net = _load_baseline_net(
+            Path(fold["checkpoint_path"]), device, str(fold["sha256"])
+        )
+        record = measure_xai_cost(
+            {"baseline_g0": lambda _image_id, x: g0(net, x, BASELINE_LAYER)},
+            samples,
+            device,
+            subset=baseline_subset,
+            plain_inference=lambda _image_id, x: net(x),
+            resident_models=1,
+        )
+        record.update(
+            {
+                "model": "corrected baseline B",
+                "fold": int(fold["fold"]),
+                "checkpoint_sha256": str(fold["sha256"]),
+                "missing_ids": missing,
+                "note": (
+                    "fold 0 stands for the baseline's G0 map; the B4 archive still "
+                    "computes all five folds"
+                ),
+            }
+        )
+        return record
+    except Exception as exc:
+        return {"status": "failed", "error": "{}: {}".format(type(exc).__name__, exc)}
+
+
+def _run_final_xai(
     fd_root: Any,
     seeds: Sequence[int],
     xai_lock: Any,
@@ -796,6 +1382,9 @@ def run_final_xai(
     dev_masks: Optional[Sequence[np.ndarray]] = None,
     device: Optional[str] = None,
     faithfulness: bool = True,
+    baseline_cv_root: Optional[Any] = None,
+    baseline_dataset: Optional[Any] = None,
+    _guards: Optional[List[Any]] = None,
 ) -> Dict[str, Any]:
     """Score the locked E3/E4 XAI cohorts with the one FD seed.
 
@@ -820,6 +1409,14 @@ def run_final_xai(
         faithfulness: compute ROAD/deletion/insertion; off only for smoke runs with
             an explicit ``out_dir`` outside the XAI roots the locked analysis plan
             registers (plus ``outputs/xai_final``).
+        baseline_cv_root: stage-2 checkpoint root of the corrected baseline B (the
+            directory holding ``densenet/densenet_512_logs/cv_record.json``). With E3
+            (``ptx498``) in a registered run it is required: the five fold checkpoints
+            and their SHA-256 come from that verified record and the five signed raw G0
+            maps of every E3 image are archived under ``<out_dir>/baseline_cv``
+            (protokol §13.1, B4). Smoke runs may omit it.
+        baseline_dataset: E3 dataset as B reads it (tests); defaults to stage 2's
+            ``OODTestDataset`` at 512.
 
     Returns:
         A summary dict naming the per-seed artefacts and the identity verdicts.
@@ -836,6 +1433,16 @@ def run_final_xai(
     if not faithfulness:
         _require_smoke_out_dir(out_dir, analysis_plan)
     values = xai_values(load_xai(config_path))
+    # Lesion-size groups use the locked pilot bounds (the ones the OOF run wrote to
+    # area_tertiles.json and the lock compared against xai.yaml), never a
+    # recomputation from the E3/E4 cohort masks (M §15.9, protokol §11.3).
+    area_bounds = values.get("area_tertiles")
+    if not isinstance(area_bounds, (list, tuple)) or len(area_bounds) != 2:
+        raise RuntimeError(
+            f"{config_path}: area_tertiles must hold the pilot's two locked GT-area "
+            f"bounds, got {area_bounds!r}"
+        )
+    area_bounds = [float(value) for value in area_bounds]
     # The final run's rule must be one geometry.to_gt_grid accepts; checked before the
     # plan, cohorts, masks or checkpoints are read so an unknown rule fails fast.
     rule = require_geometry_rule(
@@ -884,16 +1491,12 @@ def run_final_xai(
     img_size = int(recipe["img_size"])
     resolved_device = resolve_device(device)
 
-    thresholds = [float(value) for value in values["thresholds"]]
-    cam_threshold = float(values["selected"]["cam_threshold"])
-    if not any(abs(cam_threshold - value) <= 1e-9 for value in thresholds):
-        raise RuntimeError(
-            f"selected.cam_threshold {cam_threshold} is not one of the configured "
-            f"thresholds {thresholds}; the registered comparison would match no row"
-        )
+    thresholds = fixed_thresholds(values["thresholds"], f"{config_path}: thresholds")
     l_entry = selected_l_entry(values, str(recipe["backbone"]))
     l_label, l_layers, l_fusion = parse_l_candidate(l_entry)
-    percentiles = [float(value) for value in values["road_percentiles"]]
+    percentiles = require_full_road_curve(values["road_percentiles"])
+    normalization_mean, normalization_std = normalization_pair(recipe)
+    code_commit, _code_dirty = git_commit(pipeline_root())
     road_seed = int(values["road"]["seed"])
     steps = int(values["deletion"]["steps"])
     deletion_baseline = str(values["deletion"]["baseline"])
@@ -903,9 +1506,35 @@ def run_final_xai(
     if not list(cohorts):
         raise ValueError("at least one XAI cohort is required")
     cohort_datasets = _final_datasets(recipe, cohorts, overrides)
+    # protokol §13.1/B4: E3 keeps the five baseline-CV fold G0 arrays. The source is B's
+    # own stage-2 CV record (fold identities + checkpoint SHA-256, verified against the
+    # files); nothing is guessed, so a registered run without it is refused before any
+    # cohort, mask or checkpoint is read. Only smoke runs may omit it.
+    baseline = None
+    baseline_data = None
+    if E3_COHORT in cohorts and (faithfulness or baseline_cv_root is not None):
+        if baseline_cv_root is None:
+            raise ValueError(
+                "E3 (ptx498) needs the corrected baseline-CV G0 archive (protokol "
+                "§13.1); pass baseline_cv_root, the stage-2 checkpoint root holding "
+                f"{BASELINE_MODEL_NAME}/{BASELINE_MODEL_NAME}_{BASELINE_IMG_SIZE}_logs/"
+                "cv_record.json"
+            )
+        baseline = _baseline_cv_record(baseline_cv_root)
+        baseline_data = (
+            baseline_dataset if baseline_dataset is not None else _baseline_e3_dataset()
+        )
     if dev_masks is None:
         dev_masks = _dev_positive_masks(recipe)
-    baseline_map = mean_mask_stream(dev_masks)
+    mask_count = 0
+
+    def _counted_masks() -> Iterable[np.ndarray]:
+        nonlocal mask_count
+        for mask in dev_masks:
+            mask_count += 1
+            yield mask
+
+    baseline_map = mean_mask_stream(_counted_masks())
 
     root = (
         Path(out_dir)
@@ -913,6 +1542,7 @@ def run_final_xai(
         else pipeline_root() / "outputs" / "xai_final"
     )
     root.mkdir(parents=True, exist_ok=True)
+    _acquire_run_guard(root, _guards)
 
     # The seed's record is locked and bound to the plan's CV record before anything is
     # written: a rerun must not replace the registered analysis inputs, and a bad
@@ -929,6 +1559,18 @@ def run_final_xai(
             "out_dir)"
         )
 
+    # A seed directory without its summary is an earlier run that failed part-way. Its
+    # files are locked and carry that run's timestamps, so they can be neither reused
+    # nor overwritten, and they are not user data this run may rename or delete.
+    for seed in resolved_seeds:
+        stale = root / "seed_{}".format(seed)
+        if stale.exists() and not (stale / SUMMARY_JSON).exists():
+            raise RuntimeError(
+                f"{stale} holds partial outputs of an earlier run that did not finish; "
+                "this run does not delete or rename them. Move that directory aside "
+                "yourself or rerun under a new out_dir"
+            )
+
     # The seed's record is locked and bound to the plan's CV record before the loop
     # writes, so a mismatching record leaves no outputs behind.
     records: Dict[int, Dict[str, Any]] = {}
@@ -944,6 +1586,52 @@ def run_final_xai(
             )
         records[seed] = record
 
+
+    baseline_summary = None
+    if baseline is not None:
+        # B4 / protokol §13.1: E3's five baseline-CV fold G0 arrays are archived once per
+        # run (they do not depend on the FD seed), before any FD output is published, so a failure leaves a clean retry.
+        if (root / BASELINE_DIR / BASELINE_SUMMARY_JSON).exists():
+            # An earlier run published the archive and then failed before its seed
+            # summary: reuse it only if every locked hash and provenance field matches
+            # this run's inputs; it is never overwritten or deleted.
+            baseline_summary = _reuse_baseline_archive(
+                baseline,
+                [str(value) for value in cohort_datasets[E3_COHORT].image_ids],
+                root / BASELINE_DIR,
+                code_commit=code_commit,
+            )
+        else:
+            baseline_summary = _archive_baseline_g0(
+                baseline,
+                baseline_data,
+                [str(value) for value in cohort_datasets[E3_COHORT].image_ids],
+                root / BASELINE_DIR,
+                code_commit=code_commit,
+                device=resolved_device,
+            )
+
+    # The B-gate baseline is the all-development-positives mean and is identical for
+    # every image/seed; B4 keeps it as a derived GT-grid reference, not a CAM slot.
+    _publish_mean_mask(
+        root / "baselines" / "mean_mask.npz",
+        {
+            "mean_mask": np.asarray(baseline_map, dtype=np.float32),
+            "n_masks": np.asarray(mask_count, dtype=np.int64),
+            "meta": np.asarray(
+                json.dumps(
+                    {
+                        "stage": "xai_final",
+                        "geometry": "full_extent",
+                        "img_size": img_size,
+                        "created_utc": utc_now(),
+                    },
+                    sort_keys=True,
+                )
+            ),
+        },
+    )
+
     seed_summaries: List[Dict[str, Any]] = []
     for seed in resolved_seeds:
         seed_dir = root / "seed_{}".format(seed)
@@ -951,7 +1639,9 @@ def run_final_xai(
         tau = float(record["tau"])
         checkpoint = Path(record["checkpoint_path"])
         seed_dir.mkdir(parents=True, exist_ok=True)
-        net = _model_net(checkpoint, resolved_device)
+        net = _model_net(
+            checkpoint, resolved_device, str(record["checkpoint_sha256"])
+        )
 
         first_cohort = list(cohorts)[0]
         first_dataset = cohort_datasets[first_cohort]
@@ -976,10 +1666,17 @@ def run_final_xai(
         )
 
         cohort_summaries: Dict[str, Any] = {}
+        bootstrap_seed = int(values["bootstrap"]["seed"])
         for cohort_name in cohorts:
             dataset = cohort_datasets[cohort_name]
             image_ids = [str(value) for value in dataset.image_ids]
             rows_by_method: Dict[str, List[Dict[str, Any]]] = {}
+            map_index_rows: List[Dict[str, Any]] = []
+            curve_index_rows: List[Dict[str, Any]] = []
+            divergence_rows: List[Dict[str, Any]] = []
+            maps_dir = seed_dir / "maps" / cohort_name
+            curves_dir = seed_dir / "curves" / cohort_name
+            curve_files = 0
             for index, image_id in enumerate(image_ids):
                 item = dataset[index]
                 label = int(item["label"])
@@ -995,17 +1692,40 @@ def run_final_xai(
                         f"{ground_truth.shape}"
                     )
                 gt_shape = tuple(ground_truth.shape)
+                # Model-space x for CAMs/probability; raw [0, 1] for perturbation with
+                # the declared normalisation re-applied inside the model forward only.
                 x = _as_batch(item["data"]).to(net_device(net))
                 probability = float(
                     torch.sigmoid(net(x)).reshape(-1)[0].detach().cpu()
                 )
 
                 g0_result = g0(net, x)
-                maps: Dict[str, Any] = {
-                    G0_METHOD: (g0_result.vis[0], "head_conv"),
+                maps: Dict[str, Dict[str, Any]] = {
+                    G0_METHOD: {
+                        "vis": g0_result.vis[0],
+                        "raw": g0_result.raw[0],
+                        "layer": "head_conv",
+                        "fusion_inputs": None,
+                    },
                 }
                 if h_identity == "ok":
-                    maps[H_METHOD] = (hirescam(net, x).vis[0], "head_conv")
+                    h_result = hirescam(net, x)
+                    maps[H_METHOD] = {
+                        "vis": h_result.vis[0],
+                        "raw": h_result.raw[0],
+                        "layer": "head_conv",
+                        "fusion_inputs": None,
+                    }
+                    pearson = float(
+                        np.asarray(divergence(g0_result.raw, h_result.raw)).reshape(-1)[0]
+                    )
+                    divergence_rows.append(
+                        {
+                            "image_id": image_id,
+                            "g0_h_pearson": pearson,
+                            "status": str(classify_divergence(np.array([pearson]))[0]),
+                        }
+                    )
                 if l_fusion:
                     results = layercam(net, x, l_layers)
                     input_maps = [
@@ -1014,14 +1734,59 @@ def run_final_xai(
                         )
                         for result, layer in zip(results, l_layers)
                     ]
-                    maps[L_METHOD] = (layercam_fusion(input_maps), None)
+                    maps[L_METHOD] = {
+                        "vis": layercam_fusion(input_maps),
+                        "raw": None,
+                        "layer": None,
+                        "fusion_inputs": [
+                            {"layer": layer, "raw": result.raw[0]}
+                            for layer, result in zip(l_layers, results)
+                        ],
+                    }
                 else:
                     result = layercam(net, x, l_layers)[0]
-                    maps[L_METHOD] = (result.vis[0], l_layers[0])
+                    maps[L_METHOD] = {
+                        "vis": result.vis[0],
+                        "raw": result.raw[0],
+                        "layer": l_layers[0],
+                        "fusion_inputs": None,
+                    }
 
-                for method, (cam, layer) in maps.items():
+                if faithfulness:
+                    x_raw = to_raw_input(x, normalization_mean, normalization_std)
+                    perturbation_net = _NormalizedInputNet(
+                        net, normalization_mean, normalization_std
+                    )
+                    random_curves = random_baseline(
+                        perturbation_net, x_raw, steps, deletion_baseline, road_seed,
+                        image_id,
+                    )
+                    random_deletion_auc = float(
+                        np.asarray(random_curves["random_deletion_auc"]).reshape(-1)[0]
+                    )
+                    random_insertion_auc = float(
+                        np.asarray(random_curves["random_insertion_auc"]).reshape(-1)[0]
+                    )
+                    random_road_morf = float(
+                        np.asarray(random_curves["random_road_morf"]).reshape(-1)[0]
+                    )
+                    random_road_lerf = float(
+                        np.asarray(random_curves["random_road_lerf"]).reshape(-1)[0]
+                    )
+                    random_road_morf_full = float(
+                        np.asarray(random_curves["random_road_morf_full"]).reshape(-1)[0]
+                    )
+                    random_road_lerf_full = float(
+                        np.asarray(random_curves["random_road_lerf_full"]).reshape(-1)[0]
+                    )
+                    curves_arrays: Dict[str, np.ndarray] = {
+                        "prob": np.asarray(probability, dtype=np.float64),
+                        **random_curve_arrays(random_curves),
+                    }
+
+                for method, entry in maps.items():
                     cam_gt = map_on_gt_grid(
-                        cam, net, layer, gt_shape, img_size, rule
+                        entry["vis"], net, entry["layer"], gt_shape, img_size, rule
                     )
                     rows = score_image(
                         image_id=image_id,
@@ -1033,22 +1798,33 @@ def run_final_xai(
                         method=method,
                         seed=seed,
                         label=1,
+                        area_bounds=area_bounds,
                     )
                     scores: Dict[str, float] = {}
                     if faithfulness:
                         input_cam = map_on_input_grid(
-                            cam, net, layer, img_size, rule
+                            entry["vis"], net, entry["layer"], img_size, rule
                         )
-                        scores = faithfulness_values(
-                            net,
-                            x,
+                        scores, arrays = faithfulness_curves(
+                            perturbation_net,
+                            x_raw,
                             input_cam,
-                            percentiles,
                             steps,
                             deletion_baseline,
                             road_seed,
                             image_id,
                         )
+                        for suffix, array in arrays.items():
+                            curves_arrays["{}|{}".format(method, suffix)] = np.asarray(
+                                array, dtype=np.float64
+                            )
+                        scores["road_seed"] = road_seed
+                        scores["random_deletion_auc"] = random_deletion_auc
+                        scores["random_insertion_auc"] = random_insertion_auc
+                        scores["random_road_morf"] = random_road_morf
+                        scores["random_road_lerf"] = random_road_lerf
+                        scores["random_road_morf_full"] = random_road_morf_full
+                        scores["random_road_lerf_full"] = random_road_lerf_full
                     for row in rows:
                         row.update(scores)
                         if item.get("pid") is not None:
@@ -1070,6 +1846,7 @@ def run_final_xai(
                     method=BASELINE_METHOD,
                     seed=seed,
                     label=1,
+                    area_bounds=area_bounds,
                 )
                 for row in rows:
                     if item.get("pid") is not None:
@@ -1077,6 +1854,122 @@ def run_final_xai(
                     if "split" in item:
                         row["split"] = str(item["split"])
                     rows_by_method.setdefault(BASELINE_METHOD, []).append(row)
+
+                raw_arrays: Dict[str, np.ndarray] = {}
+                raw_meta: Dict[str, Dict[str, Any]] = {}
+                display = {G0_METHOD: "G0", H_METHOD: "H", L_METHOD: "L"}
+                for method, entry in maps.items():
+                    if entry["fusion_inputs"] is None:
+                        key = raw_map_key(method, entry["layer"], False)
+                        raw = np.asarray(entry["raw"], dtype=np.float32)
+                        raw_arrays[key] = raw
+                        raw_meta[key] = raw_map_meta(
+                            display.get(method, method),
+                            entry["layer"],
+                            raw.shape,
+                            rule,
+                            img_size,
+                            str(record["checkpoint_sha256"]),
+                            None,
+                            code_commit,
+                            None,
+                        )
+                    else:
+                        for fusion_input in entry["fusion_inputs"]:
+                            key = raw_map_key(method, fusion_input["layer"], True)
+                            raw = np.asarray(fusion_input["raw"], dtype=np.float32)
+                            raw_arrays[key] = raw
+                            raw_meta[key] = raw_map_meta(
+                                "fusion",
+                                fusion_input["layer"],
+                                raw.shape,
+                                rule,
+                                img_size,
+                                str(record["checkpoint_sha256"]),
+                                None,
+                                code_commit,
+                                l_layers,
+                            )
+                map_path = _image_file(maps_dir, image_id)
+                created = utc_now()
+                raw_arrays["meta"] = np.asarray(json.dumps(raw_meta, sort_keys=True))
+                digest = atomic_savez(map_path, raw_arrays)
+                for key, raw in raw_arrays.items():
+                    if key == "meta":
+                        continue
+                    meta = raw_meta[key]
+                    map_index_rows.append(
+                        map_index_row(
+                            image_id=image_id,
+                            cohort=cohort_name,
+                            stage="xai_final",
+                            fold=None,
+                            method=meta["method"],
+                            layer=meta["target_layer"],
+                            array=raw,
+                            prob=probability,
+                            checkpoint_sha256=meta["checkpoint_sha256"],
+                            geometry=rule,
+                            img_size=img_size,
+                            file=map_path,
+                            file_sha256=digest,
+                            created_utc=created,
+                        )
+                    )
+
+                if faithfulness:
+                    curves_arrays["meta"] = np.asarray(
+                        json.dumps(
+                            curve_meta(
+                                image_id=image_id,
+                                cohort=cohort_name,
+                                stage="xai_final",
+                                fold=None,
+                                bootstrap_seed=bootstrap_seed,
+                                model_seed=seed,
+                                road_seed=road_seed,
+                                road_percentiles=percentiles,
+                                steps=steps,
+                                baseline=deletion_baseline,
+                                geometry=rule,
+                                img_size=img_size,
+                                checkpoint_sha256=str(record["checkpoint_sha256"]),
+                                settings={
+                                    "road_seed": road_seed,
+                                    "road_percentiles": percentiles,
+                                    "deletion_steps": steps,
+                                    "deletion_baseline": deletion_baseline,
+                                    "atom_px": ATOM_PX,
+                                    "random_repetitions": MIN_RANDOM_REPETITIONS,
+                                    "random_road_repetitions": int(
+                                        RANDOM_ROAD_REPETITIONS
+                                    ),
+                                    "bootstrap": {
+                                        "n": int(values["bootstrap"]["n"]),
+                                        "seed": bootstrap_seed,
+                                    },
+                                },
+                            ),
+                            sort_keys=True,
+                        )
+                    )
+                    curve_path = _image_file(curves_dir, image_id)
+                    curve_digest = atomic_savez(curve_path, curves_arrays)
+                    curve_files += 1
+                    curve_index_rows.append(
+                        {
+                            "image_id": image_id,
+                            "cohort": cohort_name,
+                            "stage": "xai_final",
+                            "fold": None,
+                            "seed": bootstrap_seed,
+                            "model_seed": seed,
+                            "road_seed": road_seed,
+                            "file": str(curve_path),
+                            "file_sha256": curve_digest,
+                            "created_utc": created,
+                        }
+                    )
 
             written: Dict[str, str] = {}
             for method, rows in rows_by_method.items():
@@ -1091,10 +1984,151 @@ def run_final_xai(
                 pd.DataFrame(rows, columns=columns).to_csv(path, index=False)
                 lock_file(path)
                 written[method] = str(path)
+            maps_index_path = seed_dir / "maps_index_{}.csv".format(cohort_name)
+            atomic_write_frame(
+                pd.DataFrame(map_index_rows, columns=MAP_INDEX_COLUMNS),
+                maps_index_path,
+            )
+            curve_index_path = None
+            if faithfulness:
+                curve_index_path = seed_dir / "curves_index_{}.csv".format(cohort_name)
+                atomic_write_frame(
+                    pd.DataFrame(curve_index_rows, columns=CURVE_INDEX_COLUMNS),
+                    curve_index_path,
+                )
+            # B1/§9.5: applicability is recomputed mechanically for every
+            # (checkpoint, cohort); a failed identity is "sınanmadı", never a verdict.
+            divergence_path = None
+            if h_identity == "ok":
+                divergence_path = seed_dir / "{}_divergence.csv".format(cohort_name)
+                atomic_write_frame(
+                    pd.DataFrame(
+                        divergence_rows, columns=["image_id", "g0_h_pearson", "status"]
+                    ),
+                    divergence_path,
+                )
+                divergence_report = divergence_summary(
+                    np.array(
+                        [row["g0_h_pearson"] for row in divergence_rows],
+                        dtype=np.float64,
+                    )
+                )
+            else:
+                divergence_report = {"status": "sınanmadı"}
             cohort_summaries[cohort_name] = {
+                "divergence": divergence_report,
+                "divergence_csv": (
+                    str(divergence_path) if divergence_path is not None else None
+                ),
                 "n_images": len(image_ids),
                 "methods": written,
+                "overlap": overlap_summary(
+                    [row for rows in rows_by_method.values() for row in rows],
+                    thresholds,
+                ),
+                "maps_index_csv": str(maps_index_path),
+                "curves_index_csv": (
+                    str(curve_index_path) if curve_index_path is not None else None
+                ),
+                "n_map_files": len(image_ids),
+                "n_curve_files": curve_files,
             }
+
+        # XAI cost (P §11.3, M §15.12, M §16 #9, B6): every scientific artefact of the
+        # seed is on disk before this runs; it is measured under fork_rng and can never
+        # fail the run. Only a full (faithfulness) run measures it; smoke runs record
+        # the skip, exactly like `faithfulness=False` itself is gated.
+        cost_path = seed_dir / XAI_COST_JSON
+        cost_digest: Optional[str] = None
+        cost_write_error: Optional[str] = None
+        if not faithfulness:
+            cost_payload: Optional[Dict[str, Any]] = {
+                "status": "skipped",
+                "reason": (
+                    "smoke run (faithfulness=False); XAI cost is measured only in full "
+                    "runs"
+                ),
+                "protocol": {"spec": XAI_COST_SPEC},
+            }
+        else:
+            cost_cohort = (
+                E3_COHORT if E3_COHORT in cohorts else str(list(cohorts)[0])
+            )
+            cost_dataset = cohort_datasets[cost_cohort]
+
+            def _measure_final_cost() -> Dict[str, Any]:
+                subset = select_xai_cost_subset(
+                    [str(value) for value in cost_dataset.image_ids],
+                    manifest_sha256=cohort_manifest_sha256(cost_cohort),
+                )
+                cost_index = {
+                    str(cost_dataset.image_ids[position]): position
+                    for position in range(len(cost_dataset))
+                }
+                cost_samples = [
+                    (
+                        image_id,
+                        _as_batch(cost_dataset[cost_index[image_id]]["data"]),
+                    )
+                    for image_id in subset["image_ids"]
+                ]
+
+                def _explain_l(_image_id: str, x: torch.Tensor) -> Any:
+                    results = layercam(net, x, l_layers)
+                    if l_fusion:
+                        input_maps = [
+                            map_on_input_grid(result.vis[0], net, layer, img_size, rule)
+                            for result, layer in zip(results, l_layers)
+                        ]
+                        return layercam_fusion(input_maps)
+                    return results[0]
+
+                methods: Dict[str, Callable[[str, torch.Tensor], Any]] = {
+                    G0_METHOD: lambda _image_id, x: g0(net, x),
+                }
+                if h_identity == "ok":
+                    methods[H_METHOD] = lambda _image_id, x: hirescam(net, x)
+                methods[L_METHOD] = _explain_l
+                record = measure_xai_cost(
+                    methods,
+                    cost_samples,
+                    resolved_device,
+                    subset=subset,
+                    plain_inference=lambda _image_id, x: net(x),
+                    resident_models=1,
+                )
+                record["cohort"] = cost_cohort
+                record["seed"] = seed
+                if h_identity != "ok":
+                    record["methods"][H_METHOD] = {
+                        "status": "not_tested",
+                        "method": H_METHOD,
+                        "reason": (
+                            "HiResCAM identity failed for this seed (protokol §9.5); "
+                            "no H map is produced, so it has no measured cost"
+                        ),
+                    }
+                record["methods"]["mean_mask"] = {
+                    "status": "not_measured",
+                    "method": "mean_mask",
+                    "reason": (
+                        "the B-gate mean-mask baseline is a stored reference map, not a "
+                        "model explanation: it has no forward/backward to time"
+                    ),
+                }
+                record["baseline_cv"] = _final_baseline_cost(
+                    baseline,
+                    baseline_data,
+                    subset,
+                    resolved_device,
+                )
+                return record
+
+            cost_payload = run_xai_cost(_measure_final_cost, resolved_device)
+            try:
+                cost_digest = publish_xai_cost(cost_path, cost_payload)
+            except Exception as exc:  # recording the failure must not fail the run
+                cost_write_error = "{}: {}".format(type(exc).__name__, exc)
 
         summary = {
             "seed": seed,
@@ -1114,9 +2148,16 @@ def run_final_xai(
             "thresholds": thresholds,
             "faithfulness": bool(faithfulness),
             "road_seed": road_seed,
-            "cam_threshold": cam_threshold,
+            "atom_px": int(ATOM_PX),
+            "random_repetitions": int(MIN_RANDOM_REPETITIONS),
             "margins": dict(values["margins"]),
             "cohorts": cohort_summaries,
+            "outputs": {
+                "xai_cost_json": str(cost_path) if cost_digest is not None else None,
+                "xai_cost_sha256": cost_digest,
+                "xai_cost_status": (cost_payload or {}).get("status"),
+                "xai_cost_write_error": cost_write_error,
+            },
         }
         (seed_dir / SUMMARY_JSON).write_text(
             json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -1137,4 +2178,40 @@ def run_final_xai(
             str(summary["seed"]): summary["h_identity"] for summary in seed_summaries
         },
         "seed_summaries": seed_summaries,
+        "baseline_cv": baseline_summary,
     }
+
+
+_RUN_LOCK_NAME = ".xai_final.lock"
+
+
+def _acquire_run_guard(root: Path, guards: Optional[List[Any]]) -> None:
+    """Exclusive non-blocking lock on one output root for the whole run.
+
+    Two runs on the same root would each build staging directories and publish the same
+    write-once artefacts; the second one fails immediately instead, touching nothing of
+    the first. The lock file is a permanent sibling and is never deleted.
+    """
+    import fcntl
+
+    handle = open(root / _RUN_LOCK_NAME, "a")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        raise RuntimeError(
+            f"{root} is being written by another `xai final` run; wait for it or use a "
+            "different out_dir"
+        )
+    if guards is not None:
+        guards.append(handle)
+
+
+@functools.wraps(_run_final_xai)
+def run_final_xai(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+    guards: List[Any] = []
+    try:
+        return _run_final_xai(*args, _guards=guards, **kwargs)
+    finally:
+        for handle in guards:
+            handle.close()
