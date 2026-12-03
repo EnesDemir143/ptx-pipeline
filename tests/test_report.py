@@ -4,6 +4,11 @@ The plans are written from naming rules alone — the prediction and XAI directo
 not exist yet — then locked and run by stage 2 after synthetic CSVs with the real
 schemas are written, which is the order the protocol requires (plan first, outputs
 second).
+
+The XAI plan follows the A1/A2 gate scheme: the H and L arms are separate and each gate
+is its own family at the fixed one-sided ``alpha = 0.025``; secondary metric families
+use Holm; mIoU/Dice are in no gate. Margins come from the locked ``xai.yaml`` and the
+builder fails closed while any is pending.
 """
 
 import json
@@ -23,9 +28,11 @@ REPO_CONFIGS = Path(__file__).resolve().parents[1] / "configs"
 WINNER = "D01"
 SEEDS = [11]
 THRESHOLDS = [0.25, 0.5, 0.75]
-CAM_THRESHOLD = 0.5
 L_OPTION = "features.norm5"
 BOOTSTRAP_N_TEST = 30
+GATE_BOOTSTRAP_N = 10000
+PLAN_THRESHOLD = 0.5
+MARGINS = {"delta_F": 0.01, "eps_F": 0.01, "eps_AUPRC": 0.01, "delta_L": 0.01}
 
 CLASSIFICATION_FAMILIES = (
     "e1_classification",
@@ -34,13 +41,23 @@ CLASSIFICATION_FAMILIES = (
     "e2_label_any",
     "e4_classification",
 )
-LOCALIZATION_FAMILIES = (
+L_ARM_FAMILIES = (
     "ptx498_l_vs_g0_auprc",
+    "ptx498_l_vs_mean_mask_auprc",
+    "ptx498_l_vs_g0_faithfulness",
     "chexlocalize_l_vs_g0_auprc",
 )
-FAITHFULNESS_FAMILIES = (
+SECONDARY_FAMILY = "xai_secondary"
+H_ARM_FAMILIES = (
+    "ptx498_h_vs_g0_auprc",
+    "ptx498_h_vs_mean_mask_auprc",
     "ptx498_h_vs_g0_faithfulness",
     "chexlocalize_h_vs_g0_faithfulness",
+)
+H_GATE_FAMILIES = H_ARM_FAMILIES[:3]
+L_GATE_FAMILIES = L_ARM_FAMILIES[:3]
+MAIN_FAMILIES = (
+    set(CLASSIFICATION_FAMILIES) | set(L_ARM_FAMILIES) | {SECONDARY_FAMILY}
 )
 
 IMAGE_IDS = ["img-00", "img-01", "img-02", "img-03"]
@@ -115,23 +132,19 @@ def _write_locked_fd_plan(tmp_path: Path) -> Path:
     return path
 
 
-def _write_locked_xai(tmp_path: Path, l_option: str = L_OPTION) -> Path:
+def _write_locked_xai(
+    tmp_path: Path,
+    l_option: str = L_OPTION,
+    margins: dict = MARGINS,
+) -> Path:
     payload = yaml.safe_load((REPO_CONFIGS / "xai.yaml").read_text(encoding="utf-8"))
     payload["status"] = "approved"
     payload["thresholds"] = THRESHOLDS
     payload["selected"] = {
         "l_option": l_option,
         "geometry": "full_extent",
-        "cam_threshold": CAM_THRESHOLD,
     }
-    payload["margins"] = {
-        "delta_F": 0.01,
-        "eps_F": 0.01,
-        "eps_AUPRC": 0.01,
-        "delta_L": 0.01,
-    }
-    payload["divergence_min_fraction"] = 0.5
-    payload["area_tertiles"] = [0.02, 0.06]
+    payload["margins"] = dict(margins) if margins is not None else None
     # The plan registers xai.yaml's own bootstrap; tests use a small n for speed.
     payload["bootstrap"] = {"n": BOOTSTRAP_N_TEST, "seed": 42}
     path = tmp_path / "configs" / "xai.yaml"
@@ -160,6 +173,10 @@ def _family_map(plan: dict) -> dict:
     return {family["name"]: family for family in plan["families"]}
 
 
+def _gate(plan: dict, family: str) -> dict:
+    return _family_map(plan)[family]["comparisons"][0]
+
+
 # ------------------------------------------------------------- pre-registration (1)
 
 
@@ -179,8 +196,10 @@ def test_plan_is_built_from_naming_rules_before_any_output_exists(tmp_path):
 
     main_families = _family_map(main_plan)
     h_families = _family_map(h_plan)
-    assert set(main_families) == set(CLASSIFICATION_FAMILIES) | set(LOCALIZATION_FAMILIES)
-    assert set(h_families) == set(FAITHFULNESS_FAMILIES)
+    assert set(main_families) == MAIN_FAMILIES
+    assert set(h_families) == set(H_ARM_FAMILIES)
+    assert all(family.get("optional_arm") is True for family in h_families.values())
+    assert all("optional_arm" not in family for family in main_families.values())
 
     e1 = {c["id"]: c for c in main_families["e1_classification"]["comparisons"]}
     assert set(e1) == {"e1_classification_seed11"}
@@ -228,32 +247,133 @@ def test_plan_is_built_from_naming_rules_before_any_output_exists(tmp_path):
     # never a separately inferred `vindr_test` CSV.
     assert "vindr_test" not in main_path.read_text(encoding="utf-8")
 
-    g0_pair = main_families["ptx498_l_vs_g0_auprc"]["comparisons"][0]
-    assert g0_pair["inputs"]["a"] == str(
+    # L arm: pixel-AUPRC is higher-is-better, so a = G0 and b = L.
+    l_loc = _gate(main_plan, "ptx498_l_vs_g0_auprc")
+    assert l_loc["kind"] == "saliency_gate"
+    assert l_loc["inputs"]["a"] == str(
         (tmp_path / "xai_final" / "seed_11" / "ptx498_g0.csv").resolve()
     )
-    assert g0_pair["inputs"]["b"] == str(
+    assert l_loc["inputs"]["b"] == str(
         (tmp_path / "xai_final" / "seed_11" / "ptx498_l.csv").resolve()
     )
-    assert g0_pair["inputs"]["threshold"] == {"column": "threshold", "value": CAM_THRESHOLD}
-    assert g0_pair["p_method"] == "approx"
-    assert main_families["chexlocalize_l_vs_g0_auprc"]["comparisons"][0]["p_method"] == "permutation"
-    assert (
-        main_families["chexlocalize_l_vs_g0_auprc"]["comparisons"][0]["inputs"][
-            "patient_manifest"
-        ].endswith("chexlocalize_xai.csv")
-    )
-
-    faithfulness = h_families["ptx498_h_vs_g0_faithfulness"]["comparisons"]
-    assert {item["inputs"]["metric_column"] for item in faithfulness} == {
-        "road_morf",
-        "deletion_auc",
+    assert l_loc["inputs"]["threshold"] == {
+        "column": "threshold",
+        "value": PLAN_THRESHOLD,
     }
-    assert len(faithfulness) == len(SEEDS) * 2
-    assert {item["endpoint_class"] for item in faithfulness} == {"faithfulness"}
-    for item in faithfulness:
-        assert item["inputs"]["a"].endswith("ptx498_g0.csv")
-        assert item["inputs"]["b"].endswith("ptx498_hirescam.csv")
+    assert l_loc["gate"] == {"direction": "superiority", "margin": MARGINS["delta_L"]}
+    assert l_loc["alpha"] == 0.025
+    assert l_loc["bootstrap"] == {"n": GATE_BOOTSTRAP_N, "seed": 42}
+    assert "p_method" not in l_loc and "zero_method" not in l_loc
+
+    # B gate: pixel-AUPRC against the image-independent mean_mask map.
+    l_b = _gate(main_plan, "ptx498_l_vs_mean_mask_auprc")
+    assert l_b["inputs"]["a"].endswith("ptx498_mean_mask.csv")
+    assert l_b["inputs"]["b"].endswith("ptx498_l.csv")
+    assert l_b["gate"] == {"direction": "superiority", "margin": 0.0}
+
+    # L faithfulness: ROAD-MoRF is lower-is-better, so a = L and b = G0.
+    l_faith = _gate(main_plan, "ptx498_l_vs_g0_faithfulness")
+    assert l_faith["inputs"]["metric_column"] == "road_morf"
+    assert l_faith["inputs"]["a"].endswith("ptx498_l.csv")
+    assert l_faith["inputs"]["b"].endswith("ptx498_g0.csv")
+    assert l_faith["gate"] == {
+        "direction": "non_inferiority",
+        "margin": -MARGINS["eps_F"],
+    }
+
+    # E4-XAI is descriptive: CI-only, so no p-method/zero rule is registered at all.
+    chex_l = _family_map(main_plan)["chexlocalize_l_vs_g0_auprc"]["comparisons"][0]
+    assert chex_l["kind"] == "saliency_paired"
+    assert chex_l["uncertainty_unit"] == "patient"
+    assert chex_l["inputs"]["patient_manifest"].endswith("chexlocalize_xai.csv")
+    assert "p_method" not in chex_l and "zero_method" not in chex_l
+    assert "gate" not in chex_l
+
+    # H arm: ROAD-MoRF superiority (delta_F); localization non-inferiority.
+    h_faith = _gate(h_plan, "ptx498_h_vs_g0_faithfulness")
+    assert h_faith["kind"] == "saliency_gate"
+    assert h_faith["inputs"]["metric_column"] == "road_morf"
+    assert h_faith["inputs"]["a"].endswith("ptx498_hirescam.csv")
+    assert h_faith["inputs"]["b"].endswith("ptx498_g0.csv")
+    assert h_faith["gate"] == {
+        "direction": "superiority",
+        "margin": MARGINS["delta_F"],
+    }
+    h_loc = _gate(h_plan, "ptx498_h_vs_g0_auprc")
+    assert h_loc["gate"] == {
+        "direction": "non_inferiority",
+        "margin": -MARGINS["eps_AUPRC"],
+    }
+    h_b = _gate(h_plan, "ptx498_h_vs_mean_mask_auprc")
+    assert h_b["inputs"]["a"].endswith("ptx498_mean_mask.csv")
+    assert h_b["inputs"]["b"].endswith("ptx498_hirescam.csv")
+
+    # Arm labels and the B1 status every H comparison requires.
+    summary_json = str(
+        (tmp_path / "xai_final" / "seed_11" / "summary.json").resolve()
+    )
+    expected_requires = [
+        {"file": summary_json, "key": "h_identity", "pass": ["ok"]},
+        {
+            "file": summary_json,
+            "key": "cohorts.ptx498.divergence.status",
+            "pass": ["uygulanabilir"],
+            "not_applicable": ["uygulanamaz"],
+        },
+    ]
+    for name in L_GATE_FAMILIES:
+        gate = _gate(main_plan, name)
+        assert gate["arm"] == "L" and "requires" not in gate
+    for name in H_GATE_FAMILIES:
+        gate = _gate(h_plan, name)
+        assert gate["arm"] == "H"
+        assert gate["requires"] == expected_requires
+    # E4-XAI is descriptive: its H comparison must not read the E3 (PTX-498) divergence
+    # verdict, and no divergence value may condition it. Its only `requires` item is the
+    # identity check; its own CheXlocalize divergence status stays a reported fact in
+    # summary.json (`cohorts.chexlocalize.divergence`), not a pass/fail condition.
+    expected_descriptive_requires = [
+        {"file": summary_json, "key": "h_identity", "pass": ["ok"]}
+    ]
+    for comparison in h_families["chexlocalize_h_vs_g0_faithfulness"]["comparisons"]:
+        assert comparison["requires"] == expected_descriptive_requires
+        assert "p_method" not in comparison and "zero_method" not in comparison
+
+    # The XAI secondary metrics are ONE pre-registered Holm family (L and H members).
+    secondary = main_families[SECONDARY_FAMILY]
+    assert secondary["endpoint_class"] == "xai_secondary"
+    assert secondary["correction"] == "holm" and secondary["alpha"] == 0.05
+    members = {item["id"]: item for item in secondary["comparisons"]}
+    assert len(members) == 8
+    for arm_name, csv_name in (("l", "ptx498_l.csv"), ("h", "ptx498_hirescam.csv")):
+        for metric, p_method, method_is_b in (
+            ("hit", "mcnemar_exact", True),
+            ("insertion_auc", "approx", True),
+            ("deletion_auc", "approx", False),
+            ("road_lerf", "approx", True),
+        ):
+            member = members["xai_secondary_{}_{}_seed11".format(arm_name, metric)]
+            assert member["kind"] == "saliency_paired"
+            assert member["uncertainty_unit"] == "image"
+            assert member["p_method"] == p_method
+            assert member["inputs"]["metric_column"] == metric
+            method_side, g0_side = ("b", "a") if method_is_b else ("a", "b")
+            assert member["inputs"][method_side].endswith(csv_name)
+            assert member["inputs"][g0_side].endswith("ptx498_g0.csv")
+            if arm_name == "h":
+                assert member["optional_arm"] is True
+                assert member["requires"] == expected_requires
+            else:
+                assert "requires" not in member and "optional_arm" not in member
+
+    # mIoU/Dice never enter a gate (A7).
+    for plan in (main_plan, h_plan):
+        metrics = {
+            comparison["inputs"].get("metric_column")
+            for family in plan["families"]
+            for comparison in family["comparisons"]
+        }
+        assert not ({"miou", "dice", "iou", "miou_3"} & metrics)
 
     with pytest.raises(FileExistsError):
         build_final_plan(
@@ -272,11 +392,88 @@ def test_plan_registers_the_locked_xai_bootstrap(tmp_path):
     for key in ("plan", "plan_h"):
         plan = json.loads(Path(built["paths"][key]).read_text(encoding="utf-8"))
         for family in plan["families"]:
+            gate = all(
+                comparison["kind"] == "saliency_gate"
+                for comparison in family["comparisons"]
+            )
+            expected = (
+                {"n": GATE_BOOTSTRAP_N, "seed": 42}
+                if gate
+                else {"n": BOOTSTRAP_N_TEST, "seed": 42}
+            )
             for comparison in family["comparisons"]:
-                assert comparison["bootstrap"] == {
-                    "n": BOOTSTRAP_N_TEST,
-                    "seed": 42,
-                }, family["name"]
+                assert comparison["bootstrap"] == expected, family["name"]
+
+
+def test_gate_families_and_secondary_corrections(tmp_path):
+    built = _build(tmp_path)
+    for key in ("plan", "plan_h"):
+        plan = json.loads(Path(built["paths"][key]).read_text(encoding="utf-8"))
+        for family in plan["families"]:
+            if family["endpoint_class"] == "classification":
+                assert family["correction"] == "holm"
+                assert family["alpha"] == 0.05
+                continue
+            kinds = {comparison["kind"] for comparison in family["comparisons"]}
+            if kinds == {"saliency_gate"}:
+                # A gate family is never corrected; its `reject` repeats the decision.
+                assert family["correction"] == "bh"
+                assert family["alpha"] == 0.025
+                for comparison in family["comparisons"]:
+                    assert comparison["uncertainty_unit"] == "image"
+                    assert comparison["alpha"] == 0.025
+                    assert comparison["bootstrap"]["n"] == GATE_BOOTSTRAP_N
+                    assert comparison["arm"] in ("H", "L")
+                    assert "gate" in comparison
+                    assert "p_method" not in comparison
+                    assert "zero_method" not in comparison
+            else:
+                assert kinds == {"saliency_paired"}, family["name"]
+                assert family["correction"] == "holm"
+                assert family["alpha"] == 0.05
+                for comparison in family["comparisons"]:
+                    assert "gate" not in comparison and "arm" not in comparison
+                    if comparison["uncertainty_unit"] == "patient":
+                        # E4-XAI is CI-only: no p-method, so no p-value to correct.
+                        assert "p_method" not in comparison
+                        assert "zero_method" not in comparison
+                    else:
+                        assert family["name"] == SECONDARY_FAMILY
+                        assert comparison["p_method"] in ("approx", "mcnemar_exact")
+
+
+def test_plan_fails_closed_while_a_gate_margin_is_pending(tmp_path):
+    fd_plan = _write_locked_fd_plan(tmp_path)
+
+    # Entire margins block still null.
+    null_margins = _write_locked_xai(tmp_path / "null", margins=None)
+    with pytest.raises(ValueError, match="margins"):
+        build_final_plan(
+            tmp_path / "b",
+            tmp_path / "p",
+            tmp_path / "x",
+            SEEDS,
+            tmp_path / "null.json",
+            plan_path=fd_plan,
+            xai_config=null_margins,
+        )
+    assert not (tmp_path / "null.json").exists()
+
+    # One margin still pending: no numeric value may be invented.
+    partial = dict(MARGINS)
+    partial["eps_AUPRC"] = None
+    partial_margins = _write_locked_xai(tmp_path / "partial", margins=partial)
+    with pytest.raises(ValueError, match="eps_AUPRC"):
+        build_final_plan(
+            tmp_path / "b",
+            tmp_path / "p",
+            tmp_path / "x",
+            SEEDS,
+            tmp_path / "partial.json",
+            plan_path=fd_plan,
+            xai_config=partial_margins,
+        )
+    assert not (tmp_path / "partial.json").exists()
 
 
 def test_plan_refuses_when_an_fd_or_xai_output_already_exists(tmp_path):
@@ -479,17 +676,31 @@ def test_single_approved_seed_plan_has_one_comparison_per_family(tmp_path):
     assert main_plan["description"].startswith("FD effect (1 seed vs B)")
 
     main_families = _family_map(main_plan)
-    assert set(main_families) == set(CLASSIFICATION_FAMILIES) | set(LOCALIZATION_FAMILIES)
+    assert set(main_families) == MAIN_FAMILIES
     for name, family in main_families.items():
+        if name == SECONDARY_FAMILY:
+            # One Holm family: hit, insertion, deletion and ROAD-LeRF for L and for H.
+            assert len(family["comparisons"]) == 8
+            continue
         assert len(family["comparisons"]) == 1, name
         assert family["comparisons"][0]["id"].endswith("seed11"), name
 
-    for name, family in _family_map(h_plan).items():
-        ids = {item["id"] for item in family["comparisons"]}
-        assert ids == {
-            "{}_road_morf_seed11".format(name),
-            "{}_deletion_auc_seed11".format(name),
-        }, name
+    h_map = _family_map(h_plan)
+    assert set(h_map) == set(H_ARM_FAMILIES)
+    for name in (
+        "ptx498_h_vs_g0_auprc",
+        "ptx498_h_vs_mean_mask_auprc",
+        "ptx498_h_vs_g0_faithfulness",
+    ):
+        ids = {item["id"] for item in h_map[name]["comparisons"]}
+        assert ids == {"{}_seed11".format(name)}, name
+    chex_ids = {
+        item["id"] for item in h_map["chexlocalize_h_vs_g0_faithfulness"]["comparisons"]
+    }
+    assert chex_ids == {
+        "chexlocalize_h_vs_g0_faithfulness_road_morf_seed11",
+        "chexlocalize_h_vs_g0_faithfulness_deletion_auc_seed11",
+    }
 
 
 def test_e2_family_names_roles_and_correction_field(tmp_path):
@@ -511,9 +722,8 @@ def test_e2_family_names_roles_and_correction_field(tmp_path):
     for name in ("e2_official_test_subset", "e2_main", "e2_label_any"):
         family = families[name]
         comparison = family["comparisons"][0]
-        # Stage 2 requires `correction`/`alpha` on every family and always writes
-        # `p_bh`/`reject`; the plan cannot register a decision-free E2 family yet.
-        assert family["correction"] == "bh"
+        # Secondary (non-gate) families use Holm; BH is not used.
+        assert family["correction"] == "holm"
         assert family["alpha"] == 0.05
         assert comparison["kind"] == "classification_auroc"
         assert comparison["endpoint_class"] == "classification"
@@ -538,24 +748,26 @@ def test_e3_registers_no_classification_family(tmp_path):
     `classification_auroc` needs both classes and computes AUROC; `saliency_paired`'s
     `threshold` selects rows and `mcnemar_exact` needs a pre-binarised 0/1
     `metric_column`, which `predict.py` does not write. E3 therefore registers only its
-    pixel-AUPRC localization family, and its prediction CSV is not registered at all.
+    pixel-AUPRC gates and faithfulness comparisons, and its prediction CSV is not
+    registered at all.
     """
     built = _build(tmp_path)
     plan = json.loads(Path(built["paths"]["plan"]).read_text(encoding="utf-8"))
     for family in plan["families"]:
         if not family["name"].startswith("ptx498_"):
             continue
-        assert family["endpoint_class"] == "localization", family["name"]
+        assert family["endpoint_class"] in {"localization", "faithfulness"}, family["name"]
         for comparison in family["comparisons"]:
-            assert comparison["kind"] == "saliency_paired"
-            assert comparison["inputs"]["metric_column"] == "pixel_auprc"
-            assert comparison["inputs"]["threshold"] == {
-                "column": "threshold",
-                "value": CAM_THRESHOLD,
-            }
+            assert comparison["kind"] in {"saliency_gate", "saliency_paired"}
+            assert comparison["inputs"]["metric_column"] in {"pixel_auprc", "road_morf"}
     # `predict.py` writes `ptx498pred_<run_id>_512_ids.csv`, but no plan family may
     # claim to consume it while stage 2 has no sensitivity comparison to run.
     assert "ptx498pred_" not in json.dumps(plan)
+    secondary_metrics = {
+        item["inputs"]["metric_column"]
+        for item in _family_map(plan)[SECONDARY_FAMILY]["comparisons"]
+    }
+    assert secondary_metrics == {"hit", "insertion_auc", "deletion_auc", "road_lerf"}
 
 
 # ------------------------------------------------------- stage-2 plan run (item 8a)
@@ -580,11 +792,20 @@ def _saliency_rows(image_ids, seed, method, patients=None, split=None):
     rows = []
     for index, image_id in enumerate(image_ids):
         offsets = {
-            "g0": (0.30, 0.20, 0.30),
-            "l": (0.40, 0.30, 0.40),
-            "hirescam": (0.32, 0.10, 0.20),
+            # (pixel-AUPRC, ROAD-MoRF, deletion AUC, ROAD-LeRF, insertion AUC)
+            "g0": (0.30, 0.20, 0.30, 0.10, 0.70),
+            "l": (0.40, 0.30, 0.40, 0.12, 0.75),
+            "hirescam": (0.32, 0.10, 0.20, 0.11, 0.72),
+            "mean_mask": (0.25, 0.25, 0.35, 0.00, 0.50),
         }
-        auprc, road, deletion = offsets[method]
+        # Per-image 0/1 hit indicators, discordant with G0 on some images.
+        hits = {
+            "g0": [1.0, 1.0, 0.0, 0.0],
+            "l": [1.0, 1.0, 1.0, 0.0],
+            "hirescam": [1.0, 0.0, 1.0, 0.0],
+            "mean_mask": [0.0, 0.0, 0.0, 0.0],
+        }
+        auprc, road, deletion, lerf, insertion = offsets[method]
         for threshold in THRESHOLDS:
             row = {
                 "image_id": image_id,
@@ -595,16 +816,17 @@ def _saliency_rows(image_ids, seed, method, patients=None, split=None):
                 "precision": 0.3,
                 "coverage": 0.1,
                 "empty_pred_mask": 0,
-                "hit": 1.0,
+                "hit": hits[method][index],
                 "pixel_auprc": auprc + 0.01 * index,
                 "method": method,
                 "seed": seed,
                 "area_fraction": 0.05,
                 "k4_included": 1,
                 "road_morf": road + 0.01 * index,
-                "road_lerf": 0.1,
+                "road_lerf": lerf + 0.01 * index,
                 "deletion_auc": deletion + 0.01 * index,
-                "insertion_auc": 0.7,
+                "insertion_auc": insertion + 0.01 * index,
+                "dice": 0.4,
             }
             if patients is not None:
                 row["patient_id"] = patients[index]
@@ -620,8 +842,23 @@ def _write_csv(path: Path, rows) -> Path:
     return path
 
 
-def _write_outputs(tmp_path: Path, omit_hirescam_seed=None) -> None:
-    """Write every prediction and XAI CSV the plans name (after locking)."""
+def _summary(identity="ok", status="uygulanabilir"):
+    """The final run's per-seed ``summary.json`` fields the H gating reads (B1)."""
+    return {
+        "h_identity": identity,
+        "cohorts": {
+            "ptx498": {"divergence": {"status": status}},
+            "chexlocalize": {"divergence": {"status": status}},
+        },
+    }
+
+
+def _write_outputs(tmp_path: Path, omit_hirescam_seed=None, summary=None) -> None:
+    """Write every prediction and XAI CSV the plans name (after locking).
+
+    ``summary`` is the per-seed ``summary.json`` payload (default: identity ok and
+    divergence applicable); ``False`` writes no summary file at all.
+    """
     baseline = tmp_path / "predictions" / "baseline"
     cohorts = {
         "holdout": _prediction_rows(IMAGE_IDS, IMAGE_LABELS, PROBS_A),
@@ -668,7 +905,7 @@ def _write_outputs(tmp_path: Path, omit_hirescam_seed=None) -> None:
 
         seed_dir = tmp_path / "xai_final" / "seed_{}".format(seed)
         chex_patients = [image_id.split("_")[0] for image_id in CHEX_XAI_IDS]
-        for method in ("g0", "l", "hirescam"):
+        for method in ("g0", "l", "hirescam", "mean_mask"):
             if method == "hirescam" and seed == omit_hirescam_seed:
                 continue
             _write_csv(
@@ -678,6 +915,11 @@ def _write_outputs(tmp_path: Path, omit_hirescam_seed=None) -> None:
             _write_csv(
                 seed_dir / "chexlocalize_{}.csv".format(method),
                 _saliency_rows(CHEX_XAI_IDS, seed, method, patients=chex_patients, split="val"),
+            )
+        if summary is not False:
+            (seed_dir / "summary.json").write_text(
+                json.dumps(_summary() if summary is None else summary),
+                encoding="utf-8",
             )
 
 
@@ -693,7 +935,7 @@ def test_locked_plans_run_in_stage2_analysis_after_the_outputs_exist(tmp_path):
 
     main_out = tmp_path / "analysis" / "main"
     result = analysis.run_plan(main_plan, main_out)
-    assert set(result["outputs"]) == set(CLASSIFICATION_FAMILIES) | set(LOCALIZATION_FAMILIES)
+    assert set(result["outputs"]) == MAIN_FAMILIES
     for family in result["outputs"]:
         assert (main_out / "{}.csv".format(family)).is_file()
 
@@ -722,24 +964,86 @@ def test_locked_plans_run_in_stage2_analysis_after_the_outputs_exist(tmp_path):
     assert set(e4["n_patients"]) == {7}
     assert set(e4["n_images"]) == {len(CHEX_IDS)}
 
-    ptx = pd.read_csv(main_out / "ptx498_l_vs_g0_auprc.csv")
-    assert set(ptx["p_method"]) == {"approx"}
-    assert (ptx["estimate"] > 0).all()
+    # L arm: localization superiority, B gate and ROAD-MoRF non-inferiority.
+    l_loc = pd.read_csv(main_out / "ptx498_l_vs_g0_auprc.csv")
+    assert l_loc["p_gate"].notna().all()
+    assert set(l_loc["direction"]) == {"superiority"}
+    assert l_loc["margin"].iloc[0] == pytest.approx(MARGINS["delta_L"])
+    assert l_loc["alpha"].iloc[0] == pytest.approx(0.025)
+    assert l_loc["B"].iloc[0] == GATE_BOOTSTRAP_N
+    assert set(l_loc["decision"]) == {"pass"}
+    assert (l_loc["estimate"] > 0).all()
+    assert l_loc["p_method"].isna().all()
 
+    l_b = pd.read_csv(main_out / "ptx498_l_vs_mean_mask_auprc.csv")
+    assert l_b["margin"].iloc[0] == pytest.approx(0.0)
+    assert set(l_b["decision"]) == {"pass"}
+
+    # ROAD-MoRF is lower-is-better: the synthetic L map is less faithful, so the
+    # non-inferiority gate fails (the registered negative margin is still recorded).
+    l_faith = pd.read_csv(main_out / "ptx498_l_vs_g0_faithfulness.csv")
+    assert set(l_faith["direction"]) == {"non_inferiority"}
+    assert l_faith["margin"].iloc[0] == pytest.approx(-MARGINS["eps_F"])
+    assert set(l_faith["decision"]) == {"fail"}
+
+    # E4-XAI is descriptive: CI-only, so no p-value, no correction and no reject.
     chex = pd.read_csv(main_out / "chexlocalize_l_vs_g0_auprc.csv")
-    assert set(chex["p_method"]) == {"permutation"}
+    assert chex["p_method"].isna().all()
+    assert chex["p_raw"].isna().all() and chex["p_adjusted"].isna().all()
+    assert set(chex["correction_applied"]) == {"none"}
+    assert chex["reject"].isna().all()
+    assert (chex["estimate"] > 0).all()
+    assert chex["ci_low"].notna().all() and chex["ci_high"].notna().all()
     assert set(chex["n_patients"]) == {3}
+
+    # ONE Holm family over the eight secondary comparisons (L and H members).
+    secondary = pd.read_csv(main_out / "xai_secondary.csv")
+    assert len(secondary) == 8 and set(secondary["status"]) == {"tested"}
+    assert set(secondary["endpoint_class"]) == {"localization", "faithfulness"}
+    _, expected_adjusted = analysis.holm(secondary["p_raw"].tolist(), 0.05)
+    assert secondary["p_adjusted"].tolist() == pytest.approx(expected_adjusted)
+    assert set(secondary["correction_applied"]) == {"holm"}
+
+    # L arm: the ROAD-MoRF gate fails, so the arm fails; p_arm is the largest gate p.
+    main_arms = json.loads((main_out / "arms.json").read_text(encoding="utf-8"))
+    (l_arm,) = main_arms["arms"]
+    assert main_arms["correction_between_arms"] == "none"
+    assert l_arm["arm"] == "L" and l_arm["n_gates"] == 3 and l_arm["n_tested"] == 3
+    assert l_arm["status"] == "tested" and l_arm["decision"] == "fail"
+    assert l_arm["p_arm"] == pytest.approx(max(g["p_gate"] for g in l_arm["gates"]))
+    assert l_arm["alpha"] == 0.025
+    assert l_arm["conditional_on_s"] is True and l_arm["s_gate"]["registered"] is False
 
     h_out = tmp_path / "analysis" / "h"
     h_result = analysis.run_plan(h_plan, h_out)
-    assert set(h_result["outputs"]) == set(FAITHFULNESS_FAMILIES)
-    faithfulness = pd.read_csv(h_out / "ptx498_h_vs_g0_faithfulness.csv")
-    assert set(faithfulness["p_method"]) == {"approx"}
-    assert set(faithfulness["endpoint_class"]) == {"faithfulness"}
-    assert len(faithfulness) == len(SEEDS) * 2
+    assert set(h_result["outputs"]) == set(H_ARM_FAMILIES)
+    faith = pd.read_csv(h_out / "ptx498_h_vs_g0_faithfulness.csv")
+    assert set(faith["endpoint_class"]) == {"faithfulness"}
+    assert set(faith["direction"]) == {"superiority"}
+    assert faith["margin"].iloc[0] == pytest.approx(MARGINS["delta_F"])
+    assert set(faith["decision"]) == {"pass"}
+    assert faith["p_method"].isna().all()
+    assert set(faith["correction_applied"]) == {"none"}
+
+    h_loc = pd.read_csv(h_out / "ptx498_h_vs_g0_auprc.csv")
+    assert h_loc["margin"].iloc[0] == pytest.approx(-MARGINS["eps_AUPRC"])
+    assert set(h_loc["decision"]) == {"pass"}
+
+    chex_h = pd.read_csv(h_out / "chexlocalize_h_vs_g0_faithfulness.csv")
+    assert chex_h["p_raw"].isna().all() and chex_h["reject"].isna().all()
+    assert set(chex_h["status"]) == {"tested"}
+    assert set(chex_h["correction_applied"]) == {"none"}
+
+    # H arm: all three gates passed -> the arm passes at p_arm = the largest gate p.
+    h_arms = json.loads((h_out / "arms.json").read_text(encoding="utf-8"))["arms"]
+    (h_arm,) = h_arms
+    assert h_arm["arm"] == "H" and h_arm["n_gates"] == 3
+    assert h_arm["status"] == "tested" and h_arm["decision"] == "pass"
+    assert h_arm["p_arm"] == pytest.approx(max(g["p_gate"] for g in h_arm["gates"]))
+    assert h_arm["p_arm"] <= h_arm["alpha"] == 0.025
 
 
-def test_a_seed_without_hirescam_blocks_only_the_faithfulness_plan(tmp_path):
+def test_a_seed_without_hirescam_records_h_arm_not_tested(tmp_path):
     built = _build(tmp_path)
     main_plan = Path(built["paths"]["plan"])
     h_plan = Path(built["paths"]["plan_h"])
@@ -747,17 +1051,155 @@ def test_a_seed_without_hirescam_blocks_only_the_faithfulness_plan(tmp_path):
     analysis.lock_plan(h_plan)
     _write_outputs(tmp_path, omit_hirescam_seed=11)
 
+    # The L arm and classification still run: the missing H maps cannot block them.
     main_out = tmp_path / "analysis" / "main"
-    analysis.run_plan(main_plan, main_out)  # classification + localization still run
+    analysis.run_plan(main_plan, main_out)
     assert (main_out / "e1_classification.csv").is_file()
+    assert (main_out / "ptx498_l_vs_g0_auprc.csv").is_file()
 
+    # The optional H arm does not raise; every family is recorded "not_tested".
     h_out = tmp_path / "analysis" / "h"
-    with pytest.raises(RuntimeError, match="not found"):
-        analysis.run_plan(h_plan, h_out)
-    assert not h_out.exists() or not any(h_out.glob("*.csv"))
+    result = analysis.run_plan(h_plan, h_out)
+    assert set(result["outputs"]) == set(H_ARM_FAMILIES)
+    for family in H_ARM_FAMILIES:
+        frame = pd.read_csv(h_out / "{}.csv".format(family))
+        assert set(frame["status"]) == {"not_tested"}, family
+        assert frame["decision"].isna().all(), family
+        assert frame["p_gate"].isna().all(), family
+        assert set(frame["correction_applied"]) == {"none"}, family
+    arm = json.loads((h_out / "arms.json").read_text(encoding="utf-8"))["arms"][0]
+    assert arm["status"] == "not_tested" and arm["decision"] is None
+    l_arm = json.loads((main_out / "arms.json").read_text(encoding="utf-8"))["arms"][0]
+    assert l_arm["arm"] == "L" and l_arm["status"] == "tested"
 
 
-# ------------------------------------------------------------------------ seeds.py
+@pytest.mark.parametrize(
+    "summary, e3_status, e4_status",
+    [
+        # f lower bound 0 on E3: the E3 H gates are "uygulanamaz" (kept apart from "not
+        # tested"), but the descriptive E4-XAI H comparison is still produced because it
+        # never reads the E3 divergence verdict.
+        (_summary("ok", "uygulanamaz"), "not_applicable", "tested"),
+        # Failed identity: the HiResCAM CSVs exist, but no H score may be presented
+        # anywhere, E4 included (the identity check is E4's only condition).
+        (_summary("not_tested", "sınanmadı"), "not_tested", "not_tested"),
+        # No status file at all fails closed.
+        (False, "not_tested", "not_tested"),
+    ],
+)
+def test_h_arm_needs_identity_and_divergence_status_even_with_h_csvs(
+    tmp_path, summary, e3_status, e4_status
+):
+    built = _build(tmp_path)
+    main_plan = Path(built["paths"]["plan"])
+    h_plan = Path(built["paths"]["plan_h"])
+    analysis.lock_plan(main_plan)
+    analysis.lock_plan(h_plan)
+    _write_outputs(tmp_path, summary=summary)
+    assert (tmp_path / "xai_final" / "seed_11" / "ptx498_hirescam.csv").is_file()
+
+    main_out = tmp_path / "analysis" / "main"
+    analysis.run_plan(main_plan, main_out)
+    h_out = tmp_path / "analysis" / "h"
+    analysis.run_plan(h_plan, h_out)
+
+    for family in H_GATE_FAMILIES:
+        frame = pd.read_csv(h_out / "{}.csv".format(family))
+        assert set(frame["status"]) == {e3_status}, family
+        assert frame["p_raw"].isna().all() and frame["reject"].isna().all(), family
+        assert frame["decision"].isna().all() and frame["p_gate"].isna().all()
+    # E4-XAI is descriptive and gated only by the identity check; its own divergence
+    # status is reported in summary.json and is never a pass/fail condition here.
+    chex_h = pd.read_csv(h_out / "chexlocalize_h_vs_g0_faithfulness.csv")
+    assert set(chex_h["status"]) == {e4_status}
+    assert chex_h["p_raw"].isna().all() and chex_h["p_adjusted"].isna().all()
+    assert set(chex_h["correction_applied"]) == {"none"}
+    assert chex_h["reject"].isna().all()
+    (h_arm,) = json.loads((h_out / "arms.json").read_text(encoding="utf-8"))["arms"]
+    assert h_arm["status"] == e3_status
+    assert h_arm["decision"] is None and h_arm["p_arm"] is None
+
+    # The L arm is unaffected: same alpha, tested.
+    (l_arm,) = json.loads((main_out / "arms.json").read_text(encoding="utf-8"))["arms"]
+    assert l_arm["status"] == "tested" and l_arm["alpha"] == 0.025
+
+    # The secondary Holm family keeps its registered size (8): the four H members
+    # enter the correction with p = 1, so the L members are adjusted for eight.
+    secondary = pd.read_csv(main_out / "xai_secondary.csv")
+    l_rows = secondary[secondary["comparison_id"].str.startswith("xai_secondary_l_")]
+    h_rows = secondary[secondary["comparison_id"].str.startswith("xai_secondary_h_")]
+    assert set(l_rows["status"]) == {"tested"} and len(l_rows) == 4
+    assert set(h_rows["status"]) == {e3_status} and len(h_rows) == 4
+    assert h_rows["p_adjusted"].isna().all()
+    assert set(h_rows["correction_applied"]) == {"holm"}
+    _, expected = analysis.holm(l_rows["p_raw"].tolist() + [1.0] * 4, 0.05)
+    assert l_rows["p_adjusted"].tolist() == pytest.approx(expected[:4])
+
+
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("delta_F", -0.01),
+        ("eps_F", -1e-6),
+        ("eps_AUPRC", float("nan")),
+        ("delta_L", float("inf")),
+        ("delta_L", float("-inf")),
+    ],
+)
+def test_plan_rejects_negative_or_non_finite_margin_magnitudes(tmp_path, key, value):
+    fd_plan = _write_locked_fd_plan(tmp_path)
+    margins = dict(MARGINS)
+    margins[key] = value
+    xai_path = _write_locked_xai(tmp_path, margins=margins)
+    with pytest.raises(ValueError, match="finite and >= 0") as error:
+        build_final_plan(
+            tmp_path / "b",
+            tmp_path / "p",
+            tmp_path / "x",
+            SEEDS,
+            tmp_path / "bad.json",
+            plan_path=fd_plan,
+            xai_config=xai_path,
+        )
+    # A negative delta would turn a superiority gate into a benefit-negative one.
+    assert "margins.{}".format(key) in str(error.value)
+    assert not (tmp_path / "bad.json").exists()
+    assert not (tmp_path / "bad_h.json").exists()
+
+
+def test_zero_margin_magnitudes_are_valid(tmp_path):
+    fd_plan = _write_locked_fd_plan(tmp_path)
+    xai_path = _write_locked_xai(tmp_path, margins={key: 0.0 for key in MARGINS})
+    written = build_final_plan(
+        tmp_path / "b",
+        tmp_path / "p",
+        tmp_path / "x",
+        SEEDS,
+        tmp_path / "zero.json",
+        plan_path=fd_plan,
+        xai_config=xai_path,
+    )
+    plan = json.loads(Path(written["plan"]).read_text(encoding="utf-8"))
+    assert _gate(plan, "ptx498_l_vs_g0_auprc")["gate"]["margin"] == 0.0
+
+
+def test_plan_refuses_when_the_h_status_summary_already_exists(tmp_path):
+    fd_plan = _write_locked_fd_plan(tmp_path)
+    xai_path = _write_locked_xai(tmp_path)
+    summary = tmp_path / "xai_final" / "seed_11" / "summary.json"
+    summary.parent.mkdir(parents=True)
+    summary.write_text(json.dumps(_summary()), encoding="utf-8")
+    with pytest.raises(ValueError, match="already exist"):
+        build_final_plan(
+            tmp_path / "predictions" / "baseline",
+            tmp_path / "predictions",
+            tmp_path / "xai_final",
+            SEEDS,
+            tmp_path / "analysis_plan.json",
+            plan_path=fd_plan,
+            xai_config=xai_path,
+        )
+    assert not (tmp_path / "analysis_plan.json").exists()
 
 
 def _seed_files(tmp_path: Path):
