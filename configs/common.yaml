@@ -1,5 +1,6 @@
-# TASLAK — ekip onayı gerekli (protokol §13.1, §13.4.2). Onaylanınca status: approved; sonra `ptx3 lock common`.
-status: draft
+# Ekip onayı: 16 Ara 2026 (gerekçeler: docs/optimizasyon-adaylar/hiperparametre-karar-listesi.md §1.1).
+# Kilitten önce yalnız train.num_workers ve train.deterministic Colab'da seçilen değere göre güncellenebilir; sonra `ptx3 lock common`.
+status: approved
 img_size: 512
 cv:
   k_folds: 5              # protokol §13.4.1 (kararlı)
@@ -27,7 +28,7 @@ train:
   batch_size: 8           # = B
   accumulate_grad_batches: 1
   precision: "32"         # = B
-  num_workers: 4
+  num_workers: 8          # Colab A100-SXM4-40GB, 12 vCPU (karar 16 Ara 2026)
   deterministic: false
   bn_mode: train          # train | frozen ; D01 ve D10'da aynı (§13.4.4)
 input:

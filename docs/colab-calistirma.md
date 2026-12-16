@@ -198,12 +198,21 @@ Bu üç değer ilk oturumda, A100'ü gördükten sonra seçilir ve **bütün CV 
 
 Sıra: ayarları yerelde yaz ve kilitle → maruziyet günlüğü → CV.
 
+Kilitler **yerelde** atılır ve commit edilir. `configs/common.yaml.sha256` ve `configs/candidates.lock.json` izlenen dosyalardır; Colab'da oluşturulurlarsa repo kirli olur ve her kayıt `dirty=True` yazılır.
+
+```bash
+# yerelde, ptx-pipeline içinde; ardından commit → bundle → Drive (§2)
+uv run ptx3 lock common
+uv run ptx3 lock candidates
+```
+
+Colab'da yalnız maruziyet günlüğü açılır:
+
 ```bash
 %%bash
 cd /content/src/ptx-pipeline
 uv run ptx3 init-exposure-log        # logs/e1_exposure.jsonl → Drive'da kalıcı
-uv run ptx3 lock common
-uv run ptx3 lock candidates
+git status --porcelain               # boş olmalı
 ```
 
 CV öncesi ayrı bir duman/kontrol koşusu yapılmaz; ayarlar şimdilik olduğu gibi kullanılır (karar listesi §1.1). D10 ortak ayarlarla koşar (`deviations: []`). `E_max` tetiği (en iyi epoch = 20 veya early stopping'in 20 epoch içinde tetiklenmemesi) ve MixStyle'da teknik bir sorun CV koşuları sırasında izlenir; görülürse karar listesindeki kurala göre ele alınır.

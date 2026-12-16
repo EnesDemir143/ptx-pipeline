@@ -1,4 +1,4 @@
-# TASLAK aday — protokol §8.4.2 matris satırının config karşılığı.
+# Onaylı aday (ekip, 16 Ara 2026) — protokol §8.4.2 matris satırının config karşılığı. Kilit: `ptx3 lock candidates`.
 id: D09
 order_rank: 9
 backbone: densenet121
