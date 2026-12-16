@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
+import torch
 from pytorch_lightning.loggers import CSVLogger
 
 from sharpness_matters.config.load_config import cfg
@@ -497,12 +498,25 @@ def run_candidate_cv(
                     f"{candidate_id} fold {fold}: the trainer's evaluation dataset is "
                     "not the augmentation-free instance the factory was given"
                 )
-            ids, labels, probs = payload["model"].collect_train_predictions(
-                payload["train_idx"]
+            model = payload["model"]
+            # Lightning's teardown leaves the module on CPU (stage 2 returns it
+            # there after its OOF pass); run this pass on the accelerator, then
+            # give the VRAM back so memory does not accumulate across folds.
+            device = torch.device(
+                "cuda" if accelerator != "cpu" and torch.cuda.is_available() else "cpu"
             )
+            model.to(device)
+            try:
+                ids, labels, probs = model.collect_train_predictions(
+                    payload["train_idx"]
+                )
+            finally:
+                model.to(torch.device("cpu"))
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
             # The hook contract hands over an eval-mode module; leave it that way
             # even though the collector already restores the mode it observed.
-            payload["model"].eval()
+            model.eval()
             fold_diagnostics[fold] = {
                 "ids": ids,
                 "labels": labels,
