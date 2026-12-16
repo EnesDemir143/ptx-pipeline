@@ -1,7 +1,7 @@
 .venv/
-runs/
+runs
 outputs/
-logs/
+logs
 __pycache__/
 *.ckpt
 *.egg-info/

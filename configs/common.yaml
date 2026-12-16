@@ -45,7 +45,7 @@ ema:                      # A
   start_step: 0
   buffers: ema            # ema | copy | recompute
   eval_weights: ema       # validation, checkpoint seçimi ve final ağırlık EMA
-  fd_decay_rule: same     # same | scale_by_steps  (§13.4.4 seçenek b | a)
+  fd_decay_rule: scale_by_steps  # same | scale_by_steps  (§13.4.4 seçenek b | a); FD'de yarı ömür epoch biriminde korunur (karar 16 Ara 2026)
 mixstyle:                 # M — yalnız train modunda aktif
   p: 0.5
   alpha: 0.1
