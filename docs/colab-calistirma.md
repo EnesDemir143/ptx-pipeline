@@ -46,10 +46,10 @@ Komutlar `ap_articles` kök dizininden çalıştırılır.
 3. Veri arşivini **bir kez** oluştur (sıkıştırmasız; DICOM pek sıkışmaz):
 
    ```bash
-   tar -cf /tmp/ptx-colab/siim-acr-train.tar -C data siim-acr/dicom-images-train siim-acr/train-rle.csv
+   COPYFILE_DISABLE=1 /usr/bin/tar --no-xattrs -cf /tmp/ptx-colab/siim-acr-train.tar -C data siim-acr/dicom-images-train siim-acr/train-rle.csv
    ```
 
-   Yerelde `dicom-images-train` altında **10.712** `.dcm` dosyası var (16 Aralık 2026 sayımı); Colab'da aynı sayı görülmeli.
+   Yerelde `dicom-images-train` altında **10.712** `.dcm` dosyası var (16 Aralık 2026 sayımı); Colab'da aynı sayı görülmeli. `COPYFILE_DISABLE=1` ve `--no-xattrs` olmadan macOS tar her dosya için bir `._*` AppleDouble kopyası ekler; Colab'da `.dcm` sayısı iki katı çıkar ve bu dosyalar dataset glob'una girer.
 4. `/tmp/ptx-colab` içindekileri Drive'da `ptx-source/code/` ve `ptx-source/data/` altına yükle.
 
 ### 2.1 Drive'a yükleme — not: yalnız Enes'in MacBook'u için
