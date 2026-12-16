@@ -1,0 +1,44 @@
+{
+  "candidates": {
+    "D01": {
+      "file": "D01.yaml",
+      "sha256": "ca91ad60a4422e572dcc6c6e448465381396cc186cd3c202e76de14e1774dbb4"
+    },
+    "D02": {
+      "file": "D02.yaml",
+      "sha256": "ce4d59f5c3fbed36b7ec40e908bd5f7edf6b2728d8922599ea13ace4c1e106e1"
+    },
+    "D03": {
+      "file": "D03.yaml",
+      "sha256": "7703818f85c30b3fb99605f80de897a12a0c0bef282a199870fb8fc1ae29e2ad"
+    },
+    "D04": {
+      "file": "D04.yaml",
+      "sha256": "ca6adf5bde8081bd083fc6911e832dad961ce0e2fe4dc2918601ee9282b5e815"
+    },
+    "D05": {
+      "file": "D05.yaml",
+      "sha256": "1428de4e120956e68272202238a3e895dfd57e069cba3441f14325ea6c6f2498"
+    },
+    "D06": {
+      "file": "D06.yaml",
+      "sha256": "b3f33996167d5a36c068ac896fdbc051bf56d40fa09327be440bbd2837431236"
+    },
+    "D07": {
+      "file": "D07.yaml",
+      "sha256": "662eec39f90c5712a3688aecb034d7e66897f3e3dba9ba2582c25b8a5a37ff2c"
+    },
+    "D08": {
+      "file": "D08.yaml",
+      "sha256": "e757af0b779ab727a6abf87793e102a31ef82962feadee8295faa326fc00cce8"
+    },
+    "D09": {
+      "file": "D09.yaml",
+      "sha256": "db2694a460b2c20841449704357feddeb91e9c1d0b706ee7710006fdfb815cc7"
+    },
+    "D10": {
+      "file": "D10.yaml",
+      "sha256": "7867f55f36defa7f6e37006805b2a9ac4550ca4369588c2a423988bd0b2c5283"
+    }
+  }
+}
