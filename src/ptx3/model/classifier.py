@@ -498,7 +498,7 @@ class PTXClassifier(pl.LightningModule):
             Subset(dataset, list(indices)),
             batch_size=int(self.recipe["train"]["batch_size"]),
             shuffle=False,
-            num_workers=0,
+            num_workers=int(self.recipe["train"]["num_workers"]),
             collate_fn=(
                 partial(_train_eval_collate, require_ids=True)
                 if require_ids
