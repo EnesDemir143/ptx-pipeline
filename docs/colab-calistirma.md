@@ -196,7 +196,7 @@ Bu üç değer ilk oturumda, A100'ü gördükten sonra seçilir ve **bütün CV 
 
 ## 6. Eğitim öncesi adımlar (bir kez)
 
-Sıra: duman testi → ayarları yerelde yaz ve kilitle → maruziyet günlüğü → CV.
+Sıra: ayarları yerelde yaz ve kilitle → maruziyet günlüğü → CV.
 
 ```bash
 %%bash
@@ -206,7 +206,7 @@ uv run ptx3 lock common
 uv run ptx3 lock candidates
 ```
 
-Duman testi (A100'de gerçek ImageNet ağırlıklarıyla) bu adımlardan önce yapılır: `E_max` tetiğinin ilk kontrolü ve MixStyle hook/şekil kontrolü (karar listesi §1.1). D10 ortak ayarlarla koşar; `deviations: []`, ayrı ölçüm yok.
+CV öncesi ayrı bir duman/kontrol koşusu yapılmaz; ayarlar şimdilik olduğu gibi kullanılır (karar listesi §1.1). D10 ortak ayarlarla koşar (`deviations: []`). `E_max` tetiği (en iyi epoch = 20 veya early stopping'in 20 epoch içinde tetiklenmemesi) ve MixStyle'da teknik bir sorun CV koşuları sırasında izlenir; görülürse karar listesindeki kurala göre ele alınır.
 
 ## 7. CV koşusu
 
