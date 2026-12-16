@@ -6,7 +6,6 @@ photometric: false
 ema: false
 mixstyle: false
 loss: weighted_bce
-# ZORUNLU batch/precision sapması (protokol §8.4.2, §13.4.4 madde 23) fold
-# başına bellek/süre ölçümünden sonra buraya eklenir; değerler ölçülmeden yazılmaz:
-#   - {field: train.batch_size, value: <ölçüm>, reason: "..."}
+# Sapma yok (karar 16 Ara 2026): D10 ortak reçeteyle birebir koşar
+# (batch 8, fp32, accumulation 1, normalization none). Ayrı ölçüm yapılmaz.
 deviations: []

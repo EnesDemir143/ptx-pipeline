@@ -196,7 +196,7 @@ Bu üç değer ilk oturumda, A100'ü gördükten sonra seçilir ve **bütün CV 
 
 ## 6. Eğitim öncesi adımlar (bir kez)
 
-Sıra: duman/fizibilite → ayarları yerelde yaz ve kilitle → maruziyet günlüğü → CV.
+Sıra: duman testi → ayarları yerelde yaz ve kilitle → maruziyet günlüğü → CV.
 
 ```bash
 %%bash
@@ -206,7 +206,7 @@ uv run ptx3 lock common
 uv run ptx3 lock candidates
 ```
 
-Duman testi ve fizibilite ölçümü (A100'de gerçek ImageNet ağırlıkları, DenseNet ve B3 için bellek ve fold süresi) bu adımlardan önce yapılır. Ölçüm şunları kapatır: D10 `deviations`, `E_max` tetiğinin ilk kontrolü, MixStyle hook/şekil kontrolü (karar listesi §1.1).
+Duman testi (A100'de gerçek ImageNet ağırlıklarıyla) bu adımlardan önce yapılır: `E_max` tetiğinin ilk kontrolü ve MixStyle hook/şekil kontrolü (karar listesi §1.1). D10 ortak ayarlarla koşar; `deviations: []`, ayrı ölçüm yok.
 
 ## 7. CV koşusu
 
@@ -221,7 +221,7 @@ uv run ptx3 cv --candidate configs/candidates/D01.yaml 2>&1 | tee -a "$DRIVE_ROO
 
 - Çıktı `runs/cv/` altına, yani Drive'a yazılır; `--out-root` / `--logs-dir` vermeye gerek yoktur.
 - Tamamlanmış bir adayın `cv_record.json`'ı varsa komut reddeder (`src/ptx3/train/cv.py`); aynı aday iki kez koşulmaz.
-- Bir DenseNet adayı B'de 5 fold için yaklaşık 2–3 saat sürdü (GPU modeli kayıtlı değil); A100 süresi fizibilitede ölçülecek.
+- Bir DenseNet adayı B'de 5 fold için yaklaşık 2–3 saat sürdü (GPU modeli kayıtlı değil).
 
 **Oturum koparsa:** Kural henüz yazılmadı; sorun yaşanırsa ele alınacak (karar listesi "Hâlâ açık"). Şu anki kodda yarım aday kaldığı yerden devam etmez; yeniden çalıştırma fold 0'dan başlar. O zamana kadar: yarım kalan aday dizinini silme, `<dizin>.interrupted-<UTC>` adıyla kenara al, konsol logunu sakla ve durumu not et.
 
